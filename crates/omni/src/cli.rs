@@ -6,6 +6,7 @@
 //! `Result`; unknown input is an error that names the thing it did not
 //! recognise, never a default that silently does something else.
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::model;
@@ -40,9 +41,17 @@ pub fn dispatch(args: &[String]) -> Result<ExitCode, Error> {
     match cmd.as_str() {
         "verify" => cmd_verify(&args[1..]),
         "list" => cmd_list(),
-        "contract" => cmd_contract(),
+        "contract" => cmd_contract(&args[1..]),
+        "context-respond" => cmd_context_respond(&args[1..]),
         "model" => model::dispatch(&args[1..]).map_err(|u| Error::Format(u.0)),
-        "rollout" => crate::rollout::dispatch(&args[1..]).map_err(|u| Error::Format(u.0)),
+        "rollout" => crate::rollout::dispatch(&args[1..]),
+        "tui" => crate::tui::dispatch(&args[1..]),
+        "providers" if args.len() == 1 => crate::tui::providers(),
+        "harness" => crate::quality_cli::harness(&args[1..]),
+        "audit" => crate::quality_cli::audit(&args[1..]),
+        "route" => crate::route_cli::dispatch(&args[1..]),
+        "lifecycle" => crate::route_cli::lifecycle(&args[1..]),
+        "readiness" => crate::readiness::dispatch(&args[1..]),
         "help" | "--help" | "-h" => {
             print_usage();
             Ok(ExitCode::SUCCESS)
@@ -66,9 +75,18 @@ USAGE
     omni <SUBCOMMAND>
 
 SUBCOMMANDS
+    tui --provider NAME --model MODEL [--workspace PATH]
+                                   interactive context-aware coding and tool calls
+    providers                      list local and hosted provider presets
+    harness [--workspace PATH] [--packet PATH] [--patch-out PATH]
+                                   inspect feedback and export a validated candidate
+    audit [--workspace PATH] [--path PATH] [--json]
+                                   bounded code review for ignored errors and encoding
     verify [--group <NAME>]        run the certificate suite; non-zero on failure
     list                           list the certificate groups
-    contract                       print the cross-process contracts this build speaks
+    contract [--json]              print the cross-process contracts this build speaks
+    context-respond CHANNEL DCR STORE [BUDGET]
+                                   answer pending file-channel queries using Subnext
     model peregrine [--url U] [--key K] [--complete] [--stream]
                                    show the exact request this build would send,
                                    then try /health on the server. --complete
@@ -81,17 +99,26 @@ SUBCOMMANDS
                                    feature the subcommand reports the absence).
                                    Mirrors the peregrine entry: show argv,
                                    probe the preconditions, only call on --complete.
+    model nina --binary P --generator P --tokenizer P
+               [--backend cpu|wgpu [--device DEVICE]]
+               [--decode-policy P | --compare-decode-policy P]
+               [--dcr P --context-store P [--context-budget N]]
+                                   Read a question on stdin and run native NCM.
+                                   Use Subnext for the optional working set.
+    model nina --binary DBLOCKS --modules STORE [--domain auto|BOX/KEY[,..]]
+               [--domain-file PATH]... [--route-threshold P] [--max-new-tokens N]
+               [--nina-root DIR] [--dcr P --context-store P [--context-budget N]]
+               [--registry R --route NAME]
+                                   Serve a Nina expert-module store: base plus the
+                                   expert the domain selects (explicit wins; auto
+                                   classifies; below the threshold the base serves
+                                   alone). The answer names the store and expert
+                                   (served_by); --route pins the store.
     model dialects                 print where peregrine differs from OpenAI
-    rollout --out <path> [--graph-out <path>] [--patch-file P | --patch-stdin]
-                                   run the built-in demo baseline + a patch,
-                                   write a versioned RolloutRecord JSON to
-                                   <path>. With no --patch-file / --patch-stdin
-                                   a built-in demo patch that closes the trap
-                                   is used (which is the shape a
-                                   harness-engineer model will one day write).
-                                   --graph-out writes a GraphSnapshot JSON
-                                   built from the patched episodes, closing
-                                   the graph half of \"nothing records yet\".
+    rollout --out PATH [--tasks-file PATH] [--patch-file PATH | --patch-stdin]
+                       [--packet-out PATH] [--graph-out PATH]
+                                   compare a scripted baseline and a patch;
+                                   see 'omni rollout --help' for details
     help                           this text
 
 GATES
@@ -100,6 +127,32 @@ GATES
     scripts/audit-bad-patterns.sh --strict
     scripts/verify-certificates.sh"
     );
+}
+
+fn cmd_context_respond(args: &[String]) -> Result<ExitCode, Error> {
+    use omni_ctx::channel::{Channel, ChannelOptions};
+
+    let (directory, dcr, store, budget) = match args {
+        [directory, dcr, store] => (directory, dcr, store, 120),
+        [directory, dcr, store, budget] => {
+            let budget = budget
+                .parse::<usize>()
+                .ok()
+                .filter(|budget| (1..=4096).contains(budget))
+                .ok_or_else(|| Error::Format("BUDGET must be between 1 and 4096".into()))?;
+            (directory, dcr, store, budget)
+        }
+        _ => return Err(Error::Format("usage: context-respond CHANNEL DCR STORE [BUDGET]".into())),
+    };
+    let channel = Channel::new(ChannelOptions {
+        dir: PathBuf::from(directory),
+        ..ChannelOptions::default()
+    });
+    let count = channel.respond_once(|query| {
+        crate::nina::context(Path::new(dcr), Path::new(store), &query.text, budget, None)
+    })?;
+    println!("Published {count} context responses");
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_verify(args: &[String]) -> Result<ExitCode, Error> {
@@ -146,7 +199,21 @@ fn cmd_list() -> Result<ExitCode, Error> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_contract() -> Result<ExitCode, Error> {
+fn cmd_contract(args: &[String]) -> Result<ExitCode, Error> {
+    match args {
+        [] => {}
+        [flag] if flag == "--json" => {
+            let report = serde_json::json!({
+                "protocol": contract::PROTOCOL,
+                "request_suffix": contract::REQUEST_SUFFIX,
+                "response_suffix": contract::RESPONSE_SUFFIX,
+                "messages": omni_verify::contract::wire_shapes()?,
+            });
+            println!("{report}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        _ => return Err(Error::Format("usage: contract [--json]".into())),
+    }
     // The deployed context contract, plus omni's own. Printed by the binary
     // that enforces them, so a reader comparing against a peer's `contract.json`
     // is comparing against what this build actually speaks rather than against

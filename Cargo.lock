@@ -303,7 +303,9 @@ checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
 name = "omni"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "omni-core",
+ "omni-ctx",
  "omni-eval",
  "omni-graph",
  "omni-loop",
@@ -311,6 +313,7 @@ dependencies = [
  "omni-model-peregrine",
  "omni-model-unifur",
  "omni-verify",
+ "serde",
  "serde_json",
 ]
 
@@ -394,6 +397,7 @@ dependencies = [
  "serde",
  "serde_json",
  "ureq",
+ "url",
 ]
 
 [[package]]
@@ -417,6 +421,7 @@ dependencies = [
  "omni-loop",
  "omni-model",
  "omni-model-peregrine",
+ "serde",
  "serde_json",
 ]
 

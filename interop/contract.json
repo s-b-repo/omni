@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "protocol": "unifur-subnext-interop",
+  "messages": [
+    {
+      "name": "ContextPut",
+      "version": 1,
+      "fields": [
+        "id",
+        "kind",
+        "text",
+        "meta"
+      ],
+      "summary": "hand a context document to the context runtime for storage"
+    },
+    {
+      "name": "ContextQuery",
+      "version": 1,
+      "fields": [
+        "text",
+        "k",
+        "field"
+      ],
+      "summary": "ask for the k most relevant context documents"
+    },
+    {
+      "name": "ContextHit",
+      "version": 1,
+      "fields": [
+        "id",
+        "score",
+        "text",
+        "provenance"
+      ],
+      "summary": "one scored retrieved document, with provenance"
+    },
+    {
+      "name": "MemoryAppend",
+      "version": 1,
+      "fields": [
+        "payload"
+      ],
+      "summary": "append to the Merkle-chained long-term memory log"
+    },
+    {
+      "name": "ChannelRequest",
+      "version": 1,
+      "fields": [
+        "id",
+        "query"
+      ],
+      "summary": "file-channel envelope wrapping a ContextQuery"
+    },
+    {
+      "name": "ChannelResponse",
+      "version": 1,
+      "fields": [
+        "id",
+        "hits"
+      ],
+      "summary": "file-channel envelope carrying the ContextHit list"
+    }
+  ],
+  "channel": {
+    "request_suffix": ".request.json",
+    "response_suffix": ".response.json",
+    "write_rule": "every file is written atomically: full contents to a sibling tmp file, then rename over the destination",
+    "timeout_rule": "pollers wait with a caller-chosen timeout; expiry is a loud error naming the request id, the directory and the waited seconds — never an infinite hang"
+  }
+}

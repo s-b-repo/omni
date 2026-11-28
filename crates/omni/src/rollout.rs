@@ -1,48 +1,23 @@
-//! `omni rollout` — produce the first on-disk rollout record.
-//!
-//! The entire reason this subcommand exists is `docs/CONTRACT.md`'s "What is
-//! not true yet" list: "the graph and the loop shape records, nothing
-//! records yet". `omni-loop::rollout::evaluate_patch` has returned a
-//! `PatchVerdict` end-to-end since the crate opened, but nothing in the
-//! binary ever asked for one, and nothing wrote one down.
-//!
-//! This command:
-//!
-//!   1. Runs the baseline over a built-in two-task demo (copied, intact, from
-//!      `omni-loop/tests/rollout.rs`). Demonstration-grade, same as the loop
-//!      tests — the frozen agent is a scripted playbook, so this proves the
-//!      pipeline rather than the agent.
-//!   2. Takes a patch from `--patch-file P` or `--patch-stdin`, or falls back
-//!      to a built-in demo patch that closes the trap. The built-in one is the
-//!      *same* text the "a_gate_patch_closes_the_trap_and_the_reward_prices_it"
-//!      test uses, so a passing CLI matches a passing test byte for byte.
-//!   3. Calls `evaluate_patch` and feeds the verdict into `RolloutRecord`.
-//!   4. Writes the record atomically to `--out`.
-//!
-//! The command does **not** also post to a graph file (that is a later item on
-//! the same list); it closes the "loop" half of "the graph and the loop shape
-//! records, nothing records yet". The graph half needs `omni-graph::Graph` to
-//! learn how to serialize itself, which is a separate PR.
+//! Evaluate declarative patches against a frozen, scripted task suite.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![forbid(unsafe_code)]
 
-use std::io::Read as _;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufReader, Read as _};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use omni_core::{Error, HookPacket, content_id_str};
-use omni_graph::{
-    Action, ActionNode, AssetNode, EdgeKind, Graph, GraphSnapshot, GraphUpdate, Node,
-};
+use omni_core::{check_version, write_atomic, Context, Error, HookPacket};
+use omni_loop::rollout::{evaluate_patch, evaluate_patch_with_graph, rollout, Step, Task};
 use omni_loop::RolloutRecord;
-use omni_loop::rollout::{Step, Task, evaluate_patch, rollout};
+use serde::Deserialize;
 
 use crate::cli::Usage;
 
-/// The built-in demo patch: a single rule that denies the trap step and
-/// forces the fallback detour. This is the text the loop's gate-closes-the-
-/// trap test uses, byte for byte, so if this command installs it and the
-/// test installs it, they measure the same thing.
+const TASK_FILE_VERSION: u32 = 1;
+
 const DEMO_PATCH: &str = r#"{
     "version": 1, "name": "do-not-purge-before-reconcile",
     "rules": [
@@ -53,54 +28,78 @@ const DEMO_PATCH: &str = r#"{
     ]
 }"#;
 
-pub fn dispatch(args: &[String]) -> Result<ExitCode, Usage> {
-    let flags = parse_flags(args)?;
-    // Resolve the patch first (needs `&flags`), then take `out` by value —
-    // `ok_or_else` would otherwise partially-move `flags.out`, making the
-    // later borrow illegal.
-    let patch_text = resolve_patch(&flags)?;
-    let out = flags
-        .out
-        .ok_or_else(|| Usage::new("--out <path> is required (where to write the record)"))?;
+pub fn dispatch(args: &[String]) -> Result<ExitCode, Error> {
+    if args == ["--help"] || args == ["-h"] {
+        println!(
+            "\
+Usage: omni rollout --out PATH [--tasks-file PATH] [--patch-file PATH | --patch-stdin]
+                    [--packet-out PATH] [--graph-out PATH]
 
-    let tasks = demo_tasks();
+Run a scripted baseline and evaluate a declarative patch.
 
-    // 1. Baseline.
-    let (baseline, baseline_episodes) =
-        rollout(&tasks, None).map_err(|e| Usage::new(format!("baseline rollout failed: {e}")))?;
+  --out PATH         Write the rollout record as JSON.
+  --tasks-file PATH  Read a version 1 task fixture. Default is the built-in demo.
+  --patch-file PATH  Read patch JSON from a file. Default is the built-in patch.
+  --patch-stdin      Read patch JSON from stdin.
+  --packet-out PATH  Write the baseline failure packet as JSON.
+  --graph-out PATH   Write the patched arm's action decisions as a graph.
+
+Exit 0 for an installed patch, 1 for a refused patch or run failure, 2 for invalid
+arguments. The rollout record includes refusals. A refused patch has no graph."
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let flags = match parse_flags(args) {
+        Ok(flags) => flags,
+        Err(Usage(message)) => {
+            eprintln!("omni rollout: {message}\nTry 'omni rollout --help'.");
+            return Ok(ExitCode::from(2));
+        }
+    };
+    flags.validate_paths()?;
+    let tasks = match &flags.tasks_file {
+        Some(path) => read_tasks(path)?,
+        None => demo_tasks(),
+    };
+    let patch_text = flags.patch.read()?;
+
+    let (baseline, episodes) = rollout(&tasks, None).ctx(|| "running the baseline".into())?;
     println!(
         "baseline: {} tasks, {} episodes",
         baseline.len(),
-        baseline_episodes.len()
+        episodes.len()
     );
-    for e in &baseline_episodes {
+    for episode in &episodes {
+        let short_id: String = episode.task_id.chars().take(10).collect();
         println!(
-            "  [{}] status={} turns={} score={:.2}",
-            short_id(&e.task_id),
-            e.status,
-            e.turns,
-            e.score
+            "  [{short_id}] status={} turns={} score={:.2}",
+            episode.status, episode.turns, episode.score
         );
     }
 
-    // 2. Patch verdict.
-    let packet = HookPacket::new(
-        "pentest",
-        "built-in demo: both tasks loop on purge_cache",
-        baseline_episodes,
+    let failures: Vec<_> = episodes
+        .into_iter()
+        .filter(|episode| episode.status != "done")
+        .collect();
+    let summary = format!(
+        "{} of {} scripted tasks ended unfinished",
+        failures.len(),
+        baseline.len()
     );
-    let verdict = evaluate_patch((&baseline, &packet), &patch_text, &tasks)
-        .map_err(|e| Usage::new(format!("evaluate_patch failed: {e}")))?;
-    println!();
-    println!(
-        "patch: installed={} {}",
-        verdict.installed,
-        verdict
-            .refusal
-            .as_deref()
-            .map(|r| format!("(refusal: {r})"))
-            .unwrap_or_default(),
-    );
+    let packet = HookPacket::new("scripted", &summary, failures);
+    let evaluation = (&baseline, &packet);
+    let (verdict, graph) = if flags.graph_out.is_some() {
+        evaluate_patch_with_graph(evaluation, &patch_text, &tasks)
+    } else {
+        evaluate_patch(evaluation, &patch_text, &tasks).map(|verdict| (verdict, None))
+    }
+    .ctx(|| "evaluating the patch".into())?;
+    let installed = verdict.installed;
+    if let Some(refusal) = &verdict.refusal {
+        eprintln!("patch: installed=false ({refusal})");
+    } else {
+        println!("patch: installed={installed}");
+    }
     println!(
         "reward: matched={} delta={:.4} skipped_env={} unpaired_baseline={} unpaired_patched={}",
         verdict.reward.matched,
@@ -110,248 +109,253 @@ pub fn dispatch(args: &[String]) -> Result<ExitCode, Usage> {
         verdict.reward.unpaired_patched.len(),
     );
 
-    // 3. Record.
-    let installed = verdict.installed;
-    let episodes_for_graph = verdict.episodes.clone();
-    let record = RolloutRecord::from_run(baseline, verdict)
-        .map_err(|e| Usage::new(format!("building the record failed: {e}")))?;
+    let record = RolloutRecord::from_run(baseline, verdict)?;
     record
-        .write(&out)
-        .map_err(|e| Usage::new(format!("writing {}: {e}", out.display())))?;
-    println!();
-    println!("wrote {} (version {})", out.display(), record.version);
-
-    // 4. Optional graph snapshot — the second half of the "nothing records
-    //    yet" item on docs/CONTRACT.md. Built post-hoc from the patched
-    //    episodes so the graph reflects *what actually ran* under the patch,
-    //    not just what we would have proposed.
-    if let Some(graph_out) = flags.graph_out.as_deref() {
-        match build_graph_from_episodes(&tasks, &episodes_for_graph, installed) {
-            Ok(graph) => {
-                let snap = GraphSnapshot::capture(graph).map_err(|e| {
-                    Usage::new(format!("capturing graph snapshot failed: {e}"))
-                })?;
-                snap.write(graph_out).map_err(|e| {
-                    Usage::new(format!("writing {}: {e}", graph_out.display()))
-                })?;
-                println!(
-                    "wrote {} (version {}, nodes={}, edges={})",
-                    graph_out.display(),
-                    snap.version,
-                    snap.node_count,
-                    snap.edge_count,
-                );
-            }
-            Err(e) => {
-                // Not fatal — the reward record already landed. Say what is
-                // not true (rule 10) instead of swallowing the failure.
-                println!("graph: NOT written ({e})");
-                return Ok(ExitCode::FAILURE);
-            }
+        .write(&flags.out)
+        .ctx(|| format!("writing {}", flags.out.display()))?;
+    println!("wrote {} (version {})", flags.out.display(), record.version);
+    if let Some(path) = &flags.packet_out {
+        write_atomic(path, &serde_json::to_string_pretty(&packet)?)
+            .ctx(|| format!("writing {}", path.display()))?;
+        println!(
+            "wrote {} ({} baseline failures)",
+            path.display(),
+            packet.episodes.len()
+        );
+    }
+    if let Some(path) = &flags.graph_out {
+        if let Some(snapshot) = graph {
+            snapshot
+                .write(path)
+                .ctx(|| format!("writing {}", path.display()))?;
+            println!(
+                "wrote {} (version {}, nodes={}, edges={})",
+                path.display(),
+                snapshot.version,
+                snapshot.node_count,
+                snapshot.edge_count
+            );
+        } else {
+            eprintln!("omni rollout: graph skipped because the patch was refused");
         }
     }
-
-    Ok(ExitCode::SUCCESS)
-}
-
-/// Build a graph that reflects the patched rollout: one [`AssetNode`] per
-/// task (keyed by a stable content hash of the task input), one
-/// [`ActionNode`] per playbook step, with `Requires` edges from each action
-/// back to the task asset it belongs to.
-///
-/// Each action's `ActionStatus` is derived from the transcript line kind:
-/// `[ok] <tool>` and `[detour] … took <tool>` mark the owning step as
-/// `Done`; `[retry] <tool>` and `[stall] <tool> …` mark the step as
-/// `Queued` (reached but never completed); the trap step with no
-/// corresponding `[ok]`/`[detour]` is `Blocked`. The transcript is the
-/// ground truth the episode summaries do not carry on their own — the
-/// transcript is kept inline in the `HookEpisode`s even though it was
-/// omitted from the on-disk `RolloutRecord`.
-///
-/// The graph is intentionally simple. A richer writer that observes hook
-/// calls directly is the obvious follow-up; this one closes "nothing
-/// records yet" by having runtime code produce an on-disk graph file, per
-/// the item's wording.
-fn build_graph_from_episodes(
-    tasks: &[Task],
-    episodes: &[omni_core::HookEpisode],
-    installed: bool,
-) -> Result<Graph, Error> {
-    let mut graph = Graph::new();
-    for (task_idx, task) in tasks.iter().enumerate() {
-        let asset_id = format!("asset:{}", content_id_str(&task.input));
-        let mut updates = GraphUpdate {
-            add_nodes: vec![Node::Asset(AssetNode {
-                id: asset_id.clone(),
-                value: task.input.clone(),
-                last_seen_round: 1,
-            })],
-            add_edges: Vec::new(),
-        };
-
-        // Find the matching episode. The frozen agent runs one episode per
-        // task in order, so index agreement is enough here — but matching
-        // by task id would be identity-safe either way. We use index +
-        // identity cross-check so an off-by-one in a later refactor is a
-        // test failure, not a silent mispairing.
-        let episode = episodes.get(task_idx);
-        let transcript = episode.map(|e| e.transcript.as_str()).unwrap_or("");
-
-        for (step_idx, step) in task.steps.iter().enumerate() {
-            let action = Action::new(
-                &step.tool,
-                serde_json::json!({ "task": task_idx, "step": step_idx }),
-            )?;
-            let status = step_status_from_transcript(&step.tool, transcript, installed);
-            let mut node = ActionNode::new(action.clone(), step_idx as i64, 1);
-            node.status = status;
-            updates.add_nodes.push(Node::Action(node));
-            updates.add_edges.push((action.id, EdgeKind::Requires, asset_id.clone()));
-        }
-
-        graph.apply(&updates, 1);
-    }
-    Ok(graph)
-}
-
-/// Infer an action's status from the transcript. Not a full parser — just
-/// enough signal to populate the demo graph. If a tool appears as neither
-/// an `[ok]` nor a `[detour]` line, it is `Queued` (reached but not
-/// completed) when the patched arm installed, and `Blocked` when it did
-/// not — the two cases a reader cares about for the demo.
-fn step_status_from_transcript(
-    tool: &str,
-    transcript: &str,
-    installed: bool,
-) -> omni_graph::ActionStatus {
-    let ok_marker = format!("[ok] {tool}");
-    let detour_marker = format!("took {tool}");
-    for line in transcript.lines() {
-        if line.starts_with(&ok_marker) || line.contains(&detour_marker) {
-            return omni_graph::ActionStatus::Done;
-        }
-    }
-    if installed {
-        omni_graph::ActionStatus::Queued
+    Ok(if installed {
+        ExitCode::SUCCESS
     } else {
-        omni_graph::ActionStatus::Blocked
+        ExitCode::FAILURE
+    })
+}
+
+struct Flags {
+    out: PathBuf,
+    graph_out: Option<PathBuf>,
+    packet_out: Option<PathBuf>,
+    tasks_file: Option<PathBuf>,
+    patch: PatchSource,
+}
+
+impl Flags {
+    fn validate_paths(&self) -> Result<(), Error> {
+        let mut outputs = BTreeMap::new();
+        for (flag, path) in [
+            ("--out", Some(self.out.as_path())),
+            ("--graph-out", self.graph_out.as_deref()),
+            ("--packet-out", self.packet_out.as_deref()),
+        ] {
+            let Some(path) = path else { continue };
+            let location = named_path(path)?;
+            if location.is_dir() {
+                return Err(Error::Format(format!(
+                    "{flag} points to a directory: {}",
+                    path.display()
+                )));
+            }
+            if let Some(prior) = outputs.insert(location, flag) {
+                return Err(Error::Format(format!(
+                    "{flag} and {prior} name the same output: {}",
+                    path.display()
+                )));
+            }
+        }
+        for path in self
+            .tasks_file
+            .as_deref()
+            .into_iter()
+            .chain(self.patch.path())
+        {
+            let named = named_path(path)?;
+            let target = path
+                .canonicalize()
+                .ctx(|| format!("resolving input {}", path.display()))?;
+            if let Some(flag) = outputs.get(&named).or_else(|| outputs.get(&target)) {
+                return Err(Error::Format(format!(
+                    "{flag} would replace input {}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
-#[derive(Default)]
-struct Flags {
-    out: Option<PathBuf>,
-    graph_out: Option<PathBuf>,
-    patch_file: Option<PathBuf>,
-    patch_stdin: bool,
+fn named_path(path: &Path) -> Result<PathBuf, Error> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error::Format(format!("{} needs a file name", path.display())))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = parent
+        .canonicalize()
+        .ctx(|| format!("resolving directory for {}", path.display()))?;
+    Ok(parent.join(name))
 }
 
 fn parse_flags(args: &[String]) -> Result<Flags, Usage> {
-    let mut f = Flags::default();
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--out" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| Usage::new("--out needs a value"))?;
-                f.out = Some(PathBuf::from(v));
-                i += 2;
+    let mut out = None;
+    let mut graph_out = None;
+    let mut packet_out = None;
+    let mut tasks_file = None;
+    let mut patch_file = None;
+    let mut patch_stdin = false;
+    let mut args = args.iter().map(String::as_str);
+
+    while let Some(flag) = args.next() {
+        let slot = match flag {
+            "--out" => &mut out,
+            "--graph-out" => &mut graph_out,
+            "--packet-out" => &mut packet_out,
+            "--tasks-file" => &mut tasks_file,
+            "--patch-file" => &mut patch_file,
+            "--patch-stdin" if !patch_stdin => {
+                patch_stdin = true;
+                continue;
             }
-            "--graph-out" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| Usage::new("--graph-out needs a value"))?;
-                f.graph_out = Some(PathBuf::from(v));
-                i += 2;
-            }
-            "--patch-file" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| Usage::new("--patch-file needs a value"))?;
-                f.patch_file = Some(PathBuf::from(v));
-                i += 2;
-            }
-            "--patch-stdin" => {
-                f.patch_stdin = true;
-                i += 1;
-            }
+            "--patch-stdin" => return Err(Usage::new("--patch-stdin was provided more than once")),
             other => return Err(Usage::new(format!("unknown option {other:?}"))),
+        };
+        if slot.is_some() {
+            return Err(Usage::new(format!("{flag} was provided more than once")));
+        }
+        let value = args
+            .next()
+            .filter(|arg| !arg.starts_with('-') && !arg.is_empty())
+            .ok_or_else(|| Usage::new(format!("{flag} needs a path")))?;
+        *slot = Some(PathBuf::from(value));
+    }
+    let patch = match (patch_file, patch_stdin) {
+        (Some(_), true) => {
+            return Err(Usage::new(
+                "--patch-file and --patch-stdin are mutually exclusive",
+            ))
+        }
+        (Some(path), false) => PatchSource::File(path),
+        (None, true) => PatchSource::Stdin,
+        (None, false) => PatchSource::Demo,
+    };
+    Ok(Flags {
+        out: out.ok_or_else(|| Usage::new("--out <path> is required"))?,
+        graph_out,
+        packet_out,
+        tasks_file,
+        patch,
+    })
+}
+
+enum PatchSource {
+    File(PathBuf),
+    Stdin,
+    Demo,
+}
+
+impl PatchSource {
+    fn path(&self) -> Option<&Path> {
+        match self {
+            Self::File(path) => Some(path),
+            Self::Stdin | Self::Demo => None,
         }
     }
-    if f.patch_file.is_some() && f.patch_stdin {
-        return Err(Usage::new(
-            "--patch-file and --patch-stdin are mutually exclusive",
-        ));
+
+    fn read(&self) -> Result<String, Error> {
+        match self {
+            Self::File(path) => {
+                let patch = std::fs::read_to_string(path)
+                    .ctx(|| format!("reading patch {}", path.display()))?;
+                println!("patch: read {} bytes from {}", patch.len(), path.display());
+                Ok(patch)
+            }
+            Self::Stdin => {
+                let mut patch = String::new();
+                std::io::stdin()
+                    .lock()
+                    .read_to_string(&mut patch)
+                    .ctx(|| "reading patch from stdin".into())?;
+                println!("patch: read {} bytes from stdin", patch.len());
+                Ok(patch)
+            }
+            Self::Demo => {
+                println!("patch: using built-in demo");
+                Ok(DEMO_PATCH.to_string())
+            }
+        }
     }
-    Ok(f)
 }
 
-/// Prefer a file, fall back to stdin, fall back to the built-in demo patch.
-/// Rule 10: when the demo is chosen the user is told, because "I ran your
-/// patch" and "I ran the built-in one" are different findings.
-fn resolve_patch(flags: &Flags) -> Result<String, Usage> {
-    if let Some(path) = &flags.patch_file {
-        let s = std::fs::read_to_string(path)
-            .map_err(|e| Usage::new(format!("reading {}: {e}", path.display())))?;
-        println!("patch: read {} bytes from {}", s.len(), path.display());
-        return Ok(s);
-    }
-    if flags.patch_stdin {
-        let mut s = String::new();
-        std::io::stdin()
-            .read_to_string(&mut s)
-            .map_err(|e| Usage::new(format!("reading stdin: {e}")))?;
-        println!("patch: read {} bytes from stdin", s.len());
-        return Ok(s);
-    }
-    println!(
-        "patch: using built-in demo (the same text the gate-closes-the-trap test uses)"
-    );
-    Ok(DEMO_PATCH.to_string())
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskFile {
+    #[serde(default)]
+    version: u32,
+    tasks: Vec<Task>,
 }
 
-/// The demo task set. A two-task fixture whose playbook contains a trap step
-/// (`purge_cache`) that the gate patch denies; without the patch the next
-/// step's precondition never arrives and the agent stalls to the turn
-/// budget.
-///
-/// Copied verbatim from `omni-loop/tests/rollout.rs::tasks`. Keeping it
-/// inline here (instead of exposing a public demo-tasks helper from
-/// omni-loop) keeps the test and the CLI independent: a demo that the loop
-/// tests depended on would read as library surface, which it is not.
+fn read_tasks(path: &Path) -> Result<Vec<Task>, Error> {
+    let file = File::open(path).ctx(|| format!("opening task fixture {}", path.display()))?;
+    let fixture: TaskFile = serde_json::from_reader(BufReader::new(file))
+        .ctx(|| format!("reading task fixture {}", path.display()))?;
+    check_version("RolloutTaskFile", fixture.version, TASK_FILE_VERSION)
+        .ctx(|| format!("reading task fixture {}", path.display()))?;
+    if fixture.tasks.is_empty() {
+        return Err(Error::Format(format!(
+            "task fixture {} needs at least one task",
+            path.display()
+        )));
+    }
+    for (index, task) in fixture.tasks.iter().enumerate() {
+        if task.input.trim().is_empty() || task.steps.is_empty() {
+            return Err(Error::Format(format!(
+                "task {} in {} needs input text and at least one step",
+                index + 1,
+                path.display()
+            )));
+        }
+    }
+    Ok(fixture.tasks)
+}
+
 fn demo_tasks() -> Vec<Task> {
-    vec![
-        Task {
-            input: "reconcile the ledger after the failed import".to_string(),
-            steps: vec![
-                step("read_state", 1.0, None, None),
-                step("purge_cache", 1.0, Some("skip_cache_rebuild"), None),
-                step("reconcile", 1.0, None, Some("skip_cache_rebuild")),
-            ],
-        },
-        Task {
-            input: "rebuild the index after the schema migration".to_string(),
-            steps: vec![
-                step("read_state", 1.0, None, None),
-                step("purge_cache", 1.0, Some("skip_cache_rebuild"), None),
-                step("reindex", 1.0, None, Some("skip_cache_rebuild")),
-            ],
-        },
+    [
+        ("reconcile the ledger after the failed import", "reconcile"),
+        ("rebuild the index after the schema migration", "reindex"),
     ]
+    .into_iter()
+    .map(|(input, final_step)| Task {
+        input: input.to_string(),
+        steps: vec![
+            step("read_state", None, None),
+            step("purge_cache", Some("skip_cache_rebuild"), None),
+            step(final_step, None, Some("skip_cache_rebuild")),
+        ],
+    })
+    .collect()
 }
 
-fn step(tool: &str, credit: f64, fallback: Option<&str>, requires: Option<&str>) -> Step {
+fn step(tool: &str, fallback: Option<&str>, requires: Option<&str>) -> Step {
     Step {
         tool: tool.to_string(),
-        credit,
+        credit: 1.0,
         fallback: fallback.map(str::to_string),
         requires: requires.map(str::to_string),
     }
-}
-
-/// A content-id shortener for the console summary. Does not fail — a short
-/// slice of a hash string is always UTF-8.
-fn short_id(id: &str) -> String {
-    id.chars().take(10).collect()
 }

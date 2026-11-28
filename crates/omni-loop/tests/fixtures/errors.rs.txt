@@ -1,0 +1,2 @@
+// Deliberately bad source data for the lexical reviewer, never compiled.
+fn f() { let _ = read(); x.unwrap(); x.expect("bad"); }

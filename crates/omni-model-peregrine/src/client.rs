@@ -85,6 +85,7 @@ impl Peregrine {
                 // body*, and peregrine's body is where its error message lives.
                 // Setting this false is what lets `classify` read both.
                 .http_status_as_error(false)
+                .max_redirects(0)
                 .timeout_global(Some(Duration::from_secs(config.timeout_secs)))
                 .timeout_recv_body(Some(Duration::from_secs(config.timeout_secs)))
                 .build(),
@@ -151,6 +152,25 @@ impl Peregrine {
     /// [`Error::Format`] for 401 and every other 4xx, [`Error::Io`] for
     /// transport, and whatever [`parse_reply`] raises for a 2xx.
     pub fn send(&self, wire: &crate::wire::WireRequest) -> Result<ChatReply, Error> {
+        parse_reply(&self.post(wire)?)
+    }
+
+    /// [`Peregrine::send`], also returning the whole response body, so a
+    /// caller can read server extensions the OpenAI shape has no slot for
+    /// (a Nina module store's `nina_modules` serving record; see
+    /// [`crate::wire::nina_provenance`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Peregrine::send`].
+    pub fn send_with_body(&self, wire: &crate::wire::WireRequest) -> Result<(ChatReply, serde_json::Value), Error> {
+        let text = self.post(wire)?;
+        let reply = parse_reply(&text)?;
+        let body = serde_json::from_str(&text)?;
+        Ok((reply, body))
+    }
+
+    fn post(&self, wire: &crate::wire::WireRequest) -> Result<String, Error> {
         let mut builder = self.agent.post(&wire.url);
         for (k, v) in &wire.headers {
             builder = builder.header(k, v);
@@ -169,7 +189,7 @@ impl Peregrine {
         if !(200..300).contains(&status) {
             return Err(classify(status, &text, &wire.url));
         }
-        parse_reply(&text)
+        Ok(text)
     }
 
     /// Open a streaming chat turn.

@@ -71,6 +71,7 @@ pub const MAX_STATE_KEY_CHARS: usize = 100;
 pub const MAX_STATE_VALUE_CHARS: usize = 500;
 /// Longest patch name, in characters.
 pub const MAX_NAME_CHARS: usize = 100;
+const HINT_SEPARATOR: &str = "\n\n";
 
 // ── schema ──────────────────────────────────────────────────────────────────
 
@@ -86,7 +87,7 @@ pub enum Lifecycle {
     /// Before each candidate action. Pure; [`HookRuntime`] implements
     /// [`omni_model::Gate`] with exactly these rules.
     OnBeforeAction,
-    /// After each episode. The only position that may abort a run.
+    /// After each turn, including a stall or refusal. May abort the episode.
     OnPostStep,
 }
 
@@ -123,17 +124,18 @@ impl Lifecycle {
         }
     }
 
-    /// Whether `when` can be evaluated at this position. `on_before_action`
-    /// runs *before* any episode exists, so matchers over episode data are
-    /// refused there rather than silently never firing.
+    /// Whether the data read by `when` is available at this position.
     #[must_use]
     pub fn admits_matcher(self, when: &Matcher) -> bool {
         match self {
+            Lifecycle::OnInit | Lifecycle::MakePreHint => {
+                matches!(when, Matcher::Always | Matcher::SignalAtLeast { .. })
+            }
             Lifecycle::OnBeforeAction => matches!(
                 when,
                 Matcher::Always | Matcher::TranscriptContains { .. } | Matcher::StatusEquals { .. }
             ),
-            _ => true,
+            Lifecycle::OnPostStep => !matches!(when, Matcher::SignalAtLeast { .. }),
         }
     }
 }
@@ -141,21 +143,30 @@ impl Lifecycle {
 /// What a rule matches on. Every matcher reads data the rollout already
 /// produced — a hook never reaches outside its arguments.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Matcher {
     /// Fires unconditionally.
+    #[serde(deserialize_with = "deserialize_always")]
     Always,
     /// At episode positions: the episode's transcript contains this text
     /// (the packet's transcripts are already redacted and truncated
     /// upstream). At `on_before_action`: the tool name contains it.
     TranscriptContains { text: String },
-    /// At episode positions: the episode ended with this status. At
+    /// At post-step: the episode currently has this status. At
     /// `on_before_action`: the tool name equals it.
     StatusEquals { status: String },
     /// The episode reached at least this many turns.
     TurnsAtLeast { n: usize },
     /// The packet carries a deterministic signal of at least this value.
     SignalAtLeast { key: String, at_least: u64 },
+}
+
+fn deserialize_always<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct EmptyMatcher {}
+    let EmptyMatcher {} = EmptyMatcher::deserialize(deserializer)?;
+    Ok(())
 }
 
 impl Matcher {
@@ -176,7 +187,7 @@ impl Matcher {
 
 /// What a rule does when it fires.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Effect {
     /// Prepend guidance before the model's first turn.
     InjectHint { text: String },
@@ -187,12 +198,13 @@ pub enum Effect {
     Annotate { note: String },
     /// Write one bounded entry into the session state.
     Remember { key: String, value: String },
-    /// End the run after this episode, with a reason.
+    /// End the episode after this turn, with a reason.
     Abort { reason: String },
 }
 
 /// One rule: a position, a matcher, an effect.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HookRule {
     pub at: Lifecycle,
     pub when: Matcher,
@@ -201,6 +213,7 @@ pub struct HookRule {
 
 /// A harness-engineer patch: the unit the loop installs, reruns and scores.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HookPatch {
     #[serde(default)]
     pub version: u32,
@@ -254,7 +267,7 @@ impl HookPatch {
                 return Err(Error::Hook {
                     hook: self.name.clone(),
                     reason: format!(
-                        "rule {i}: matcher {} is not evaluable at {} — no episode exists there",
+                        "rule {i}: matcher {} is not evaluable at {}",
                         matcher_kind(&rule.when),
                         rule.at.as_str()
                     ),
@@ -276,6 +289,9 @@ impl HookPatch {
                                 "rule {i}: injected hint exceeds {MAX_HINT_CHARS} characters"
                             ),
                         });
+                    }
+                    if prehint_total > 0 {
+                        prehint_total += HINT_SEPARATOR.len();
                     }
                     prehint_total += chars;
                     if prehint_total > MAX_PREHINT_TOTAL_CHARS {
@@ -509,11 +525,11 @@ impl HookRuntime {
         if hints.is_empty() {
             None
         } else {
-            Some(hints.join("\n\n"))
+            Some(hints.join(HINT_SEPARATOR))
         }
     }
 
-    /// Lifecycle 4: after one episode. The only position that can end a run.
+    /// Lifecycle 4: after one turn. May end the episode.
     pub fn on_post_step(&mut self, episode: &HookEpisode) -> Flow {
         let fired = self.fire(Lifecycle::OnPostStep, Some(episode), &[]);
         for effect in &fired {

@@ -13,13 +13,18 @@ path = "src/main.rs"
 
 [dependencies]
 omni-core = { workspace = true }
+omni-ctx = { workspace = true }
+omni-eval = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 omni-model = { workspace = true }
 omni-model-peregrine = { workspace = true }
 omni-model-unifur = { workspace = true, optional = true }
 omni-verify = { workspace = true }
 omni-loop = { workspace = true }
-omni-eval = { workspace = true }
+base64 = "0.23"
+
+[dev-dependencies]
 omni-graph = { workspace = true }
 
 [features]

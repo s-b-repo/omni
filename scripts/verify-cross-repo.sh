@@ -8,10 +8,9 @@
 # runtime — it is a document that parses on both sides and carries nothing, and
 # the channel goes quiet rather than loud.
 #
-# So this gate exists to make the seams checkable from outside the language
-# that has to change. Everything here is a file comparison or a constant
-# comparison; nothing requires the other repos to build, to be a workspace
-# member, or to know omni exists. That matters twice over:
+# The workspace check builds the participants and executes the active
+# responder. The deployed audit below checks source files and constants,
+# without requiring the historical checkouts to build. That matters twice over:
 #
 #   1. The repos are not in one workspace. `peregrine-ctx` is a vendored port,
 #      `dcr` is reached by absolute path. A drift check that needed a build
@@ -25,12 +24,13 @@
 # you have to remember is a gate you skip.
 #
 # Usage:
-#   verify-cross-repo.sh [--strict] [--self-test] [--quiet]
+#   verify-cross-repo.sh [--strict] [--self-test] [--quiet] [--deployed]
 #
-#   --strict      any finding exits non-zero. Without it the run reports and
-#                 exits 0, the same ratchet shape as `audit-bad-patterns.sh`:
-#                 findings stay visible while the gate is advisory, and the
-#                 gate is only a gate when somebody runs it with --strict.
+#   The default verifies the checked-out workspace using the real responder
+#   and the Unifur exporter. Set VCX_WORKSPACE_*_TARGET to reuse build outputs.
+#   --deployed    audit the legacy deployed paths and vendored port.
+#   --strict      make reported findings fail the deployed audit. The workspace
+#                 check always exits non-zero on failure.
 #   --self-test   plant each known-bad condition in a temp tree and assert the
 #                 gate still catches it. Also asserts a clean tree passes.
 #   --quiet       findings only; no section narrative on stdout.
@@ -69,7 +69,9 @@ UNIFUR_INTEROP="$UNIFUR/src/interop.rs"
 # deployed side uncheckable. This list is the whole of that exemption: an empty
 # one would make the deployed-side comparison vacuous, which is why the gate
 # asserts every name in it really is gated rather than trusting the list.
-OMNI_OWN_MESSAGES="HookPacket"
+# AdaptiveState is the adaptive harness's own state file (`.omni/harness.json`,
+# `omni-loop/src/adaptive.rs`); nothing in unifur reads or writes it.
+OMNI_OWN_MESSAGES="HookPacket AdaptiveState"
 
 # The deployed message names and the constant that carries each one's version.
 # A name in contract.json that is not in this table is a finding, not a skip:
@@ -102,6 +104,10 @@ PORT_ALLOWED_DIFFER="lib.rs main.rs"
 STRICT=0
 QUIET=0
 SELFTEST=0
+DEPLOYED=0
+if [ -n "${VCX_SUBNEXT:-}${VCX_SUBNEXT_STALE:-}${VCX_PEREGRINE_CTX:-}${VCX_UNIFUR:-}${VCX_INTEROP_DIR:-}${VCX_LEDGER:-}" ]; then
+    DEPLOYED=1
+fi
 
 usage() { sed -n '/^# Usage:/,/^# Exit:/p' "$0" | sed 's/^# \?//; $d'; }
 
@@ -110,10 +116,18 @@ while [ "$#" -gt 0 ]; do
         --strict)    STRICT=1; shift ;;
         --quiet)     QUIET=1; shift ;;
         --self-test) SELFTEST=1; shift ;;
+        --deployed)  DEPLOYED=1; shift ;;
         -h|--help)   usage; exit 0 ;;
         *) echo "unknown option $1" >&2; usage >&2; exit 2 ;;
     esac
 done
+
+if [ "$DEPLOYED" = "0" ]; then
+    WORKSPACE_ARGS=(--root "$ROOT")
+    [ "$SELFTEST" = "0" ] || WORKSPACE_ARGS+=(--self-test)
+    [ "$QUIET" = "0" ] || WORKSPACE_ARGS+=(--quiet)
+    exec python3 "$ROOT/scripts/verify-workspace-context.py" "${WORKSPACE_ARGS[@]}"
+fi
 
 # ── Reporting ───────────────────────────────────────────────────────────────
 #

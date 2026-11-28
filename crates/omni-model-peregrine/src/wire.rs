@@ -176,7 +176,7 @@ fn message_to_wire(m: &Message) -> Value {
             "name": name,
             "content": content,
         }),
-        Message::Assistant { content, tool_calls } => {
+        Message::Assistant { content, reasoning_content, tool_calls } => {
             let mut o = json!({"role": "assistant"});
             // `content: null` on a tool-calling turn is the documented shape and
             // is what OpenAI sends. Sending `""` instead is accepted by some
@@ -185,6 +185,9 @@ fn message_to_wire(m: &Message) -> Value {
                 Some(c) => json!(c),
                 None => Value::Null,
             };
+            if let Some(reasoning) = reasoning_content {
+                o["reasoning_content"] = json!(reasoning);
+            }
             if !tool_calls.is_empty() {
                 o["tool_calls"] = Value::Array(tool_calls.iter().map(tool_call_to_wire).collect());
             }
@@ -239,10 +242,22 @@ pub fn parse_reply(body: &str) -> Result<ChatReply, Error> {
     let raw = choice.get("message").ok_or_else(|| {
         Error::Format("chat completion choices[0] has no message".into())
     })?;
+    if !raw.is_object() {
+        return Err(Error::Format("chat completion message must be an object".into()));
+    }
+    for field in ["content", "reasoning_content"] {
+        if raw.get(field).is_some_and(|value| !value.is_null() && !value.is_string()) {
+            return Err(Error::Format(format!("chat completion {field} must be text or null")));
+        }
+    }
 
     let content = raw.get("content").and_then(Value::as_str).map(str::to_string);
+    let reasoning_content = raw.get("reasoning_content").and_then(Value::as_str).map(str::to_string);
 
     let mut tool_calls = Vec::new();
+    if raw.get("tool_calls").is_some_and(|value| !value.is_null() && !value.is_array()) {
+        return Err(Error::Format("chat completion tool_calls must be an array or null".into()));
+    }
     if let Some(arr) = raw.get("tool_calls").and_then(Value::as_array) {
         for c in arr {
             let id = c.get("id").and_then(Value::as_str).unwrap_or("");
@@ -253,21 +268,42 @@ pub fn parse_reply(body: &str) -> Result<ChatReply, Error> {
             let arguments = function
                 .get("arguments")
                 .and_then(Value::as_str)
-                .unwrap_or("{}");
+                .ok_or_else(|| Error::Format(format!("tool call {id:?} is missing its argument string")))?;
+            if id.is_empty() || name.is_empty() || tool_calls.iter().any(|call: &ToolCall| call.id == id) {
+                return Err(Error::Format("tool calls need unique non-empty IDs and function names".into()));
+            }
             tool_calls.push(ToolCall::parse(id, name, arguments)?);
         }
     }
 
-    let usage = v.get("usage").map(|u| omni_model::Usage {
-        prompt_tokens: u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
-        completion_tokens: u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
-    });
+    let usage = match v.get("usage").filter(|usage| !usage.is_null()) {
+        Some(usage) => {
+            let count = |field| -> Result<u32, Error> {
+                match usage.get(field).and_then(Value::as_u64).and_then(|value| u32::try_from(value).ok()) {
+                    Some(value) => Ok(value),
+                    None => Err(Error::Format(format!("usage.{field} must be a non-negative 32-bit count"))),
+                }
+            };
+            Some(omni_model::Usage { prompt_tokens: count("prompt_tokens")?, completion_tokens: count("completion_tokens")? })
+        }
+        None => None,
+    };
 
     Ok(ChatReply {
-        message: Message::Assistant { content, tool_calls },
+        message: Message::Assistant { content, reasoning_content, tool_calls },
         finish_reason: finish,
         usage,
     })
+}
+
+/// The serving record a Nina module store attaches to a completion
+/// (`nina_modules`: the store's manifest sha256, base digest, the expert(s)
+/// that served with their digests and contract domains, and the selection),
+/// when the server sent one. Non-streaming replies carry it at the top level;
+/// a stream carries it on the closing chunk.
+#[must_use]
+pub fn nina_provenance(body: &Value) -> Option<&Value> {
+    body.get("nina_modules").filter(|value| value.is_object())
 }
 
 fn error_message(err: &Value) -> String {
@@ -840,7 +876,7 @@ impl StreamAccumulator {
         }
 
         Ok(ChatReply {
-            message: Message::Assistant { content: self.content.clone(), tool_calls },
+            message: Message::Assistant { content: self.content.clone(), reasoning_content: None, tool_calls },
             finish_reason: finish,
             // Never fabricated. `usage` appears once in all of `peregrine-serve`
             // — the non-streaming body at `main.rs:1252` — so a stream has none

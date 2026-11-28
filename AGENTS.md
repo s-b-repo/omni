@@ -53,7 +53,7 @@ cargo test --workspace                            # 0 failures
 cargo clippy --workspace --all-targets            # no new warnings
 scripts/audit-bad-patterns.sh --strict            # exit 0 required
 scripts/verify-certificates.sh                    # every certificate, exit 0 required
-scripts/verify-cross-repo.sh --strict             # no drift from the other repos
+scripts/verify-cross-repo.sh --strict             # workspace wire contract and responder
 ```
 
 Plus, before you trust either audit script itself:
@@ -66,16 +66,11 @@ scripts/verify-cross-repo.sh --self-test          # so does this one
 The last four have the same shape on purpose: one command each, non-zero on
 failure, reason on stderr.
 
-`verify-cross-repo.sh` is the only gate that looks outside this tree. It exists
-because the four repos are joined by versioned contracts and a vendored port,
-and neither of those rots quietly. It checks that the canonical subnext checkout
-is the one carrying the live responder, that `peregrine-ctx` still differs from
-`subnext/src` in exactly the two files the prefix rename allows, that `GATED`
-covers every message the deployed contract declares, that unifur's and subnext's
-message shapes agree field-for-field, and that every citation in
-`docs/NEGATIVE-RESULTS.md` still resolves. It has no `--accept-drift` flag, and
-that is deliberate: a finding you can switch off is a finding you will switch
-off.
+`verify-cross-repo.sh` checks the sibling Subnext dependency, compares the
+Unifur-generated contract with Omni's certified message shapes, and runs a
+file-channel round trip against a real Subnext store. `--deployed` runs the
+historical deployment audit, which also checks the vendored Peregrine port
+and the citations tied to those checkouts.
 
 `--all-targets` on clippy is not optional. Without it `cargo check` skips test
 targets, so a signature change can leave a `#[cfg(test)]` module uncompilable
