@@ -45,7 +45,9 @@
 pub mod atomic;
 pub mod canonical;
 pub mod contract;
+pub mod digest;
 pub mod error;
+pub mod feedback;
 pub mod ids;
 
 pub use atomic::{write_atomic, write_atomic_if_absent};
@@ -56,5 +58,7 @@ pub use contract::{
     INTEROP_DIR, MEMORY_APPEND_VERSION, MemoryAppend, PROTOCOL, Provenance, VERSIONED_MESSAGES,
     check_version, validate_id,
 };
+pub use digest::{Sha256, file_digest, normalize_digest, sha256_digest};
 pub use error::{Context, Error, note_advisory};
+pub use feedback::{ADAPTIVE_STATE_VERSION, AdaptiveState, Lesson};
 pub use ids::{Clock, content_id, content_id_str};

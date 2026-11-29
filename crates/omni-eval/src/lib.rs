@@ -23,6 +23,10 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
+pub mod readiness;
+pub mod route;
+pub mod scorecard;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use omni_core::Error;
@@ -186,12 +190,17 @@ impl Batch {
     ///
     /// # Errors
     ///
-    /// [`Error::Format`] when a scored episode's `score` is not finite — a NaN
-    /// measure cannot be allowed into a mean, and a serde `null` from a
-    /// corrupted number would quietly do exactly that.
+    /// [`Error::Format`] for a duplicate task identity or a non-finite score.
     pub fn from_episodes(episodes: &[omni_core::HookEpisode]) -> Result<Self, Error> {
         let mut batch = Self::new();
         for (i, e) in episodes.iter().enumerate() {
+            if batch.runs.contains_key(&e.task_id) {
+                return Err(Error::Format(format!(
+                    "episode {} has duplicate task identity {:?}",
+                    i + 1,
+                    e.task_id
+                )));
+            }
             if e.status == "env" {
                 batch.record(e.task_id.clone(), RunOutcome::MissingEnv(e.transcript.clone()));
                 continue;

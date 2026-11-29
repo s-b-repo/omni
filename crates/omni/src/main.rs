@@ -7,11 +7,19 @@
 //! for a harness that runs model-written code is the wrong place to own one.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![forbid(unsafe_code)]
 
 mod cli;
 mod model;
 mod nina;
 mod rollout;
+mod control;
+mod tui;
+mod workspace;
+mod quality_cli;
+mod sandbox;
+mod readiness;
+mod route_cli;
 
 use std::process::ExitCode;
 

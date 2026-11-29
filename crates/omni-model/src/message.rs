@@ -27,6 +27,10 @@ pub enum Message {
     Assistant {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         content: Option<String>,
+        /// Provider continuation data, preserved for reasoning models during
+        /// tool round trips. Never treated as instructions or shown as an answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_content: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_calls: Vec<ToolCall>,
     },
@@ -62,13 +66,14 @@ impl Message {
     pub fn assistant(content: impl Into<String>) -> Self {
         Message::Assistant {
             content: Some(content.into()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
         }
     }
 
     /// An assistant turn carrying tool calls only.
     pub fn assistant_tool_calls(calls: Vec<ToolCall>) -> Self {
-        Message::Assistant { content: None, tool_calls: calls }
+        Message::Assistant { content: None, reasoning_content: None, tool_calls: calls }
     }
 
     /// A tool result turn.

@@ -12,3 +12,6 @@ target-cuda/
 # bench-data/, never leave raw runs in the tree.
 bench-data/scratch/
 /out/
+
+# Operator-owned feedback, approvals, stop marker and local build outputs.
+.omni/

@@ -71,11 +71,14 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod client;
+pub mod provider;
 pub mod wire;
+
+pub use provider::{Compatible, DomainHint, HintState, Provider, nina_request, provider_request, with_nina_hint};
 
 pub use client::{ChatStream, Peregrine};
 pub use wire::{
     Config, DONE_SENTINEL, SseFrame, SseParser, StreamAccumulator, StreamChunk, ToolCallFragment,
     WireRequest, build_request, chat_stream_request, chunk_from_frame, completions_url,
-    extract_error, is_event_stream, parse_reply,
+    extract_error, is_event_stream, nina_provenance, parse_reply,
 };

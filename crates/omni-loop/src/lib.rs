@@ -32,6 +32,10 @@ use omni_model::{Gate, GateKind};
 use serde::{Deserialize, Serialize};
 
 pub mod record;
+pub mod adaptive;
+pub mod lifecycle;
+pub mod session;
+pub mod quality;
 pub mod rollout;
 
 pub use record::{EpisodeSummary, ROLLOUT_RECORD_VERSION, RolloutRecord};

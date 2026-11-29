@@ -124,6 +124,8 @@ struct ActionControl {
     remaining: usize,
     approvals: BTreeMap<String, (ToolCall, Instant)>,
     used: BTreeSet<String>,
+    /// Opt-in: also record refused, declined and unapprovable calls.
+    audit_refusals: bool,
 }
 
 impl ActionControl {
@@ -144,6 +146,20 @@ impl ActionControl {
         self.audit.write_all(&line).ctx(|| "writing the tool audit record".into())?;
         self.audit.sync_data().ctx(|| "syncing the tool audit record".into())
     }
+
+    fn record_refusal(&mut self, event: &str, call: &ToolCall, decision: &Decision) -> Result<(), Error> {
+        if !self.audit_refusals {
+            return Ok(());
+        }
+        let digest = omni_core::ids::content_id(&omni_core::canonical::canonical_bytes(&call.arguments)?);
+        let mut line = serde_json::to_vec(&serde_json::json!({
+            "event": event, "call": call.id, "tool": call.name, "arguments_digest": digest,
+            "kind": decision.kind.as_str(), "reason": decision.reason,
+        })).ctx(|| "encoding a refusal audit record".into())?;
+        line.push(b'\n');
+        self.audit.write_all(&line).ctx(|| "writing the refusal audit record".into())?;
+        self.audit.sync_data().ctx(|| "syncing the refusal audit record".into())
+    }
 }
 
 impl ToolRegistry {
@@ -161,10 +177,40 @@ impl ToolRegistry {
         Ok(Self {
             control: Some(ActionControl {
                 audit, stop_file, remaining: max_calls,
-                approvals: BTreeMap::new(), used: BTreeSet::new(),
+                approvals: BTreeMap::new(), used: BTreeSet::new(), audit_refusals: false,
             }),
             ..Self::default()
         })
+    }
+
+    /// Opt in to auditing refusals: every call the policy refuses, every
+    /// approval request for an out-of-policy call, and every consequential
+    /// call the operator declines is appended to the audit file as
+    /// `dispatch.refused`, `approval.refused` or `approval.declined`, with the
+    /// gate kind and reason. Off by default so existing audit files keep
+    /// their shape.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Format`] when no operator control is installed.
+    pub fn audit_refusals(&mut self) -> Result<(), Error> {
+        let control = self.control.as_mut().ok_or_else(|| Error::Format("refusal auditing needs operator control".into()))?;
+        control.audit_refusals = true;
+        Ok(())
+    }
+
+    /// Record that `call` did not run, with the decision that stopped it.
+    /// A no-op unless [`ToolRegistry::audit_refusals`] was enabled.
+    ///
+    /// # Errors
+    ///
+    /// Audit I/O.
+    pub fn record_refusal(&mut self, call: &ToolCall, decision: &Decision) -> Result<(), Error> {
+        let event = if self.requires_approval(call) { "approval.declined" } else { "dispatch.refused" };
+        match self.control.as_mut() {
+            Some(control) => control.record_refusal(event, call, decision),
+            None => Ok(()),
+        }
     }
 
     /// Register a reviewed read-only implementation. It still needs a policy.
@@ -179,6 +225,11 @@ impl ToolRegistry {
     /// results cannot create an approval. The registry instance is the run.
     pub fn approve_once(&mut self, call: &ToolCall, ttl: Duration) -> Result<(), Error> {
         let policy = self.evaluate_policy(&call.name, &call.arguments);
+        if !policy.allowed {
+            if let Some(control) = self.control.as_mut() {
+                control.record_refusal("approval.refused", call, &policy)?;
+            }
+        }
         if !policy.allowed || call.id.is_empty() || ttl.is_zero() || ttl > Duration::from_secs(300) {
             return Err(Error::Format("approval requires an in-policy call, an ID and a lifetime up to five minutes".into()));
         }
@@ -274,6 +325,21 @@ impl ToolRegistry {
         policy
     }
 
+    /// Whether a host approval can authorize this call. A policy refusal or
+    /// unknown tool cannot be overridden by an approval prompt.
+    #[must_use]
+    pub fn requires_approval(&self, call: &ToolCall) -> bool {
+        !self.read_only.contains(&call.name)
+            && self.evaluate_policy(&call.name, &call.arguments).allowed
+            && !self.evaluate(call).allowed
+    }
+
+    /// Host cancellation check; deliberately separate from pure policy.
+    pub fn check_running(&self) -> Result<(), Error> {
+        if let Some(control) = &self.control { control.check_running()?; }
+        Ok(())
+    }
+
     fn evaluate_policy(&self, tool: &str, args: &Value) -> Decision {
         // Registration is checked before policy, so "you do not have a tool
         // called X" is never reported as "the ROE refused X" — those call for
@@ -297,6 +363,9 @@ impl ToolRegistry {
     pub fn call(&mut self, call: &ToolCall) -> Result<ToolOutput, Error> {
         let decision = self.evaluate(call);
         if !decision.allowed {
+            if let Some(control) = self.control.as_mut() {
+                control.record_refusal("dispatch.refused", call, &decision)?;
+            }
             return Err(Error::Format(format!(
                 "tool {} blocked by {}: {}",
                 call.name,

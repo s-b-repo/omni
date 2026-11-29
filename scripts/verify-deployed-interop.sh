@@ -69,7 +69,9 @@ UNIFUR_INTEROP="$UNIFUR/src/interop.rs"
 # deployed side uncheckable. This list is the whole of that exemption: an empty
 # one would make the deployed-side comparison vacuous, which is why the gate
 # asserts every name in it really is gated rather than trusting the list.
-OMNI_OWN_MESSAGES="HookPacket"
+# AdaptiveState is the adaptive harness's own state file (`.omni/harness.json`,
+# `omni-loop/src/adaptive.rs`); nothing in unifur reads or writes it.
+OMNI_OWN_MESSAGES="HookPacket AdaptiveState"
 
 # The deployed message names and the constant that carries each one's version.
 # A name in contract.json that is not in this table is a finding, not a skip:

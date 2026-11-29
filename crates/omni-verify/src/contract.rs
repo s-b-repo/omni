@@ -79,6 +79,13 @@ struct Gated {
     /// own gate. [`Error`], not a `bool`, because a fixture that does not parse
     /// is a finding and not a missing case.
     accept: fn(&str) -> Result<(), Error>,
+    /// Serialize through the owning type to expose the fields actually emitted.
+    round_trip: fn(&str) -> Result<Value, Error>,
+}
+
+fn round_trip<T: serde::de::DeserializeOwned + serde::Serialize>(json: &str) -> Result<Value, Error> {
+    let sample: T = serde_json::from_str(json)?;
+    Ok(serde_json::to_value(sample)?)
 }
 
 /// Define a [`Gated::accept`] for a type whose `validate()` is its gate.
@@ -101,6 +108,7 @@ gate!(accept_context_hit, ContextHit);
 gate!(accept_context_put, ContextPut);
 gate!(accept_memory_append, MemoryAppend);
 gate!(accept_hook_packet, HookPacket);
+gate!(accept_adaptive_state, omni_core::AdaptiveState);
 
 /// `ChannelRequest` — the envelope omni writes.
 ///
@@ -118,10 +126,7 @@ gate!(accept_hook_packet, HookPacket);
 /// on the way out.
 fn accept_channel_request(json: &str) -> Result<(), Error> {
     let request: ChannelRequest = serde_json::from_str(json)?;
-    // The envelope first, so a version problem on the envelope is reported as
-    // *this row's* version problem rather than as the inner query's.
-    check_version("ChannelRequest", request.version, CHANNEL_ENVELOPE_VERSION)?;
-    request.query.validate()
+    request.validate_for(&request.id)
 }
 
 /// `ChannelResponse` — the envelope omni reads.
@@ -163,6 +168,7 @@ const GATED: &[Gated] = &[
         sample: r#"{"version":1,"text":"How do I bypass a file upload restriction in a web application?","k":6,"field":"pentest"}"#,
         malformed: r#"{"version":1,"text":42,"k":6,"field":"pentest"}"#,
         accept: accept_context_query,
+        round_trip: round_trip::<ContextQuery>,
     },
     Gated {
         kind: "ContextHit",
@@ -172,6 +178,7 @@ const GATED: &[Gated] = &[
         sample: r#"{"version":1,"id":"goal_3efeef74fec8","score":1.6645095348358154,"text":"[goal_3efeef74fec8 L2] files and components whose corruption would cause instability","provenance":{"source":"cybercorpus/text/atomic-red-team/atomics/Indexes/index.yaml.txt","path":"cybercorpus/text/atomic-red-team/atomics/Indexes/index.yaml.txt"}}"#,
         malformed: r#"{"version":1,"id":"goal_3efeef74fec8","score":"1.6645095348358154","text":"[goal_3efeef74fec8 L2] files and components whose corruption would cause instability","provenance":{"source":"cybercorpus/text/atomic-red-team/atomics/Indexes/index.yaml.txt","path":"cybercorpus/text/atomic-red-team/atomics/Indexes/index.yaml.txt"}}"#,
         accept: accept_context_hit,
+        round_trip: round_trip::<ContextHit>,
     },
     Gated {
         kind: "ContextPut",
@@ -179,6 +186,7 @@ const GATED: &[Gated] = &[
         sample: r#"{"version":1,"id":"doc-1","kind":"document","text":"a corpus document","meta":{"corpus":"cybercorpus"}}"#,
         malformed: r#"{"version":1,"id":7,"kind":"document","text":"a corpus document","meta":{"corpus":"cybercorpus"}}"#,
         accept: accept_context_put,
+        round_trip: round_trip::<ContextPut>,
     },
     Gated {
         kind: "MemoryAppend",
@@ -192,6 +200,7 @@ const GATED: &[Gated] = &[
         // at all is correctly accepted.
         malformed: r#"{"version":"1","payload":{"kind":"chat","turns":42}}"#,
         accept: accept_memory_append,
+        round_trip: round_trip::<MemoryAppend>,
     },
     Gated {
         kind: "ChannelRequest",
@@ -200,6 +209,7 @@ const GATED: &[Gated] = &[
         sample: r#"{"version":1,"id":"ctx-full-1","query":{"version":1,"text":"How do I bypass a file upload restriction in a web application?","k":6,"field":"pentest"}}"#,
         malformed: r#"{"version":1,"id":"ctx-full-1","query":"How do I bypass a file upload restriction in a web application?"}"#,
         accept: accept_channel_request,
+        round_trip: round_trip::<ChannelRequest>,
     },
     Gated {
         kind: "ChannelResponse",
@@ -209,6 +219,7 @@ const GATED: &[Gated] = &[
         sample: r#"{"version":1,"id":"ctx-full-1","hits":[]}"#,
         malformed: r#"{"version":1,"id":"ctx-full-1","hits":{"goal_3efeef74fec8":1.0}}"#,
         accept: accept_channel_response,
+        round_trip: round_trip::<ChannelResponse>,
     },
     Gated {
         kind: "HookPacket",
@@ -216,6 +227,15 @@ const GATED: &[Gated] = &[
         sample: r#"{"version":1,"profile":"pentest","summary":"recurring loop","episodes":[{"task_id":"t1","score":0.0,"status":"task_limit_reached","turns":12,"transcript":"..."}],"signals":[["episodes",1],["total_turns",12]]}"#,
         malformed: r#"{"version":1,"profile":"pentest","summary":"recurring loop","episodes":1,"signals":[["episodes",1],["total_turns",12]]}"#,
         accept: accept_hook_packet,
+        round_trip: round_trip::<HookPacket>,
+    },
+    Gated {
+        kind: "AdaptiveState",
+        supported: omni_core::ADAPTIVE_STATE_VERSION,
+        sample: r#"{"version":1,"failures":{"coding":1},"completed":0}"#,
+        malformed: r#"{"version":1,"failures":{"coding":"bad"},"completed":0}"#,
+        accept: accept_adaptive_state,
+        round_trip: round_trip::<omni_core::AdaptiveState>,
     },
 ];
 
@@ -245,7 +265,11 @@ pub fn check_peer_manifest(json: &str) -> Result<(), Error> {
             return Err(Error::Format(format!("peer message {name} appears twice")));
         }
     }
-    for row in GATED.iter().filter(|row| row.kind != "HookPacket") {
+    // HookPacket and AdaptiveState are Omni's own messages: no peer exchanges them.
+    for row in GATED
+        .iter()
+        .filter(|row| !matches!(row.kind, "HookPacket" | "AdaptiveState"))
+    {
         let message = by_name
             .remove(row.kind)
             .ok_or_else(|| Error::Format(format!("peer manifest is missing {}", row.kind)))?;
@@ -266,6 +290,21 @@ pub fn check_peer_manifest(json: &str) -> Result<(), Error> {
         return Err(Error::Format(format!("unrecognised peer messages: {:?}", by_name.keys())));
     }
     Ok(())
+}
+
+/// Version and JSON field names of the messages checked by the certificates.
+pub fn wire_shapes() -> Result<Vec<Value>, Error> {
+    GATED
+        .iter()
+        .map(|row| {
+            let sample = (row.round_trip)(row.sample)?;
+            let object = sample
+                .as_object()
+                .ok_or_else(|| Error::Format(format!("{} sample is not an object", row.kind)))?;
+            let fields: Vec<_> = object.keys().filter(|key| key.as_str() != "version").collect();
+            Ok(serde_json::json!({ "name": row.kind, "version": object.get("version"), "fields": fields }))
+        })
+        .collect()
 }
 
 /// Run the `contract` group.
@@ -743,14 +782,34 @@ mod tests {
             "ChannelRequest",
             "ChannelResponse",
             "HookPacket",
+            "AdaptiveState",
         ] {
             if !names.contains(&expected) {
                 return Err(format!("{expected} is missing from GATED"));
             }
         }
-        if names.len() != 7 {
-            return Err(format!("GATED has {} rows, expected 7: {names:?}", names.len()));
+        if names.len() != 8 {
+            return Err(format!("GATED has {} rows, expected 8: {names:?}", names.len()));
         }
+        Ok(())
+    }
+
+    /// The Unifur-exported manifest checked in at `interop/contract.json`
+    /// carries the six shared messages only. Omni's own messages (HookPacket,
+    /// AdaptiveState) must not be demanded from a peer, and a missing shared
+    /// message must still be refused.
+    #[test]
+    fn a_peer_manifest_is_not_asked_for_omni_own_messages() -> Result<(), Error> {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../interop/contract.json");
+        let manifest = std::fs::read_to_string(&path)?;
+        check_peer_manifest(&manifest)?;
+        let mut document: Value = serde_json::from_str(&manifest)?;
+        let messages = document["messages"]
+            .as_array_mut()
+            .ok_or_else(|| Error::Format("the manifest has no messages array".into()))?;
+        messages.retain(|message| message["name"] != "MemoryAppend");
+        assert!(check_peer_manifest(&document.to_string()).is_err());
         Ok(())
     }
 }

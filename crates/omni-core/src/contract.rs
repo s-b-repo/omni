@@ -87,6 +87,7 @@ pub const VERSIONED_MESSAGES: &[(&str, u32)] = &[
     ("ChannelRequest", CHANNEL_ENVELOPE_VERSION),
     ("ChannelResponse", CHANNEL_ENVELOPE_VERSION),
     ("HookPacket", HOOK_PACKET_VERSION),
+    ("AdaptiveState", crate::ADAPTIVE_STATE_VERSION),
 ];
 
 /// The directory the deployed unifur↔subnext channel lives in.
@@ -376,7 +377,14 @@ fn signals_from(episodes: &[HookEpisode]) -> Vec<(String, u64)> {
 
     // Terminal statuses, counted by exact string so an unrecognised status is
     // simply not counted rather than being folded into a catch-all.
-    for status in ["task_limit_reached", "budget_exhausted", "policy_blocked", "tool_error"] {
+    for status in [
+        "task_limit_reached",
+        "budget_exhausted",
+        "policy_blocked",
+        "tool_error",
+        "loop",
+        "aborted",
+    ] {
         let n = episodes.iter().filter(|e| e.status == status).count() as u64;
         if n > 0 {
             signals.push((format!("status:{status}"), n));

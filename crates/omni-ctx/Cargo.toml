@@ -10,7 +10,9 @@ repository.workspace = true
 [dependencies]
 omni-core = { workspace = true }
 omni-model = { workspace = true }
-# Use the Subnext checkout beside the Omni repository.
+# Use the Subnext checkout beside the Omni repository: it owns DCR and the
+# stored evidence. Omni hosts the file-channel responder and forwards queries
+# to Subnext.
 dcr = { path = "../../../subnext" }
 serde = { workspace = true }
 serde_json = { workspace = true }

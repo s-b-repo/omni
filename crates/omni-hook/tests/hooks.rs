@@ -96,6 +96,42 @@ fn an_episode_matcher_at_action_time_is_refused() -> Result<(), Error> {
 }
 
 #[test]
+fn matchers_must_read_data_available_at_their_lifecycle() -> Result<(), Error> {
+    expect_refusal(
+        r#"{"version":1,"name":"early-turns","rules":[{
+            "at":"on_init","when":{"kind":"turns_at_least","n":1},
+            "effect":{"kind":"annotate","note":"first turn"}
+        }]}"#,
+        "matcher turns_at_least is not evaluable at on_init",
+    )?;
+    expect_refusal(
+        r#"{"version":1,"name":"late-signal","rules":[{
+            "at":"on_post_step","when":{"kind":"signal_at_least","key":"status:loop","at_least":1},
+            "effect":{"kind":"abort","reason":"stop"}
+        }]}"#,
+        "matcher signal_at_least is not evaluable at on_post_step",
+    )
+}
+
+#[test]
+fn an_unknown_matcher_field_is_refused() -> Result<(), Error> {
+    expect_refusal(
+        r#"{"version":1,"name":"extra-field","rules":[{
+            "at":"on_before_action","when":{"kind":"status_equals","status":"clear","extra":"cache"},
+            "effect":{"kind":"deny","reason":"keep cache"}
+        }]}"#,
+        "unknown field",
+    )?;
+    expect_refusal(
+        r#"{"version":1,"name":"extra-field","rules":[{
+            "at":"on_before_action","when":{"kind":"always","status":"clear"},
+            "effect":{"kind":"deny","reason":"keep cache"}
+        }]}"#,
+        "unknown field",
+    )
+}
+
+#[test]
 fn budget_exceedance_is_refused_at_install() -> Result<(), Error> {
     let hint = "x".repeat(2001);
     expect_refusal(
@@ -161,6 +197,26 @@ fn a_combined_prehint_over_the_total_cap_is_refused() -> Result<(), Error> {
         ),
         "combined pre-hint exceeds",
     )
+}
+
+#[test]
+fn the_prehint_budget_counts_the_join_separator() -> Result<(), Error> {
+    let patch = |second: usize| {
+        let one = "a".repeat(2000);
+        let two = "b".repeat(second);
+        format!(
+            r#"{{"version":1,"name":"exact-budget","rules":[
+                {{"at":"make_pre_hint","when":{{"kind":"always"}},
+                 "effect":{{"kind":"inject_hint","text":"{one}"}}}},
+                {{"at":"make_pre_hint","when":{{"kind":"always"}},
+                 "effect":{{"kind":"inject_hint","text":"{two}"}}}}
+            ]}}"#
+        )
+    };
+    let mut runtime = HookRuntime::new(HookPatch::install(&patch(1998))?);
+    let packet = HookPacket::new("scripted", "empty baseline", Vec::new());
+    assert_eq!(runtime.make_pre_hint(&packet).as_deref().map(str::len), Some(4000));
+    expect_refusal(&patch(1999), "combined pre-hint exceeds")
 }
 
 #[test]

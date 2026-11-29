@@ -72,7 +72,15 @@ Unifur's emitted file-channel manifest against Omni's wire types, and
 trains a small CPU fixture to exercise the actual Subnext and Nina CLI route.
 It validates the bounded evidence, counts latent updates, and compares the
 Subnext store hashes after inference. Use `--deployed-contract PATH` to
-validate a deployment's manifest in the same run.
+validate a deployment's manifest in the same run. `HookPacket` and
+`AdaptiveState` are Omni's own messages and are never asked of a peer.
+
+`verify-cross-repo.sh --workspace` compares the Unifur-generated contract
+checked in at `interop/contract.json` with Omni's certified message shapes and
+runs a file-channel round trip, including rejection and replay, against a real
+Subnext store. `--deployed` (or `--legacy-interop`) runs the historical
+deployment audit, which also checks the vendored Peregrine port and the
+citations tied to those checkouts.
 
 `--all-targets` on clippy is not optional. Without it `cargo check` skips test
 targets, so a signature change can leave a `#[cfg(test)]` module uncompilable

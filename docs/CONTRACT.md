@@ -49,6 +49,7 @@ const GATED: &[Gated] = &[
     Gated { kind: "ChannelRequest",  supported: CHANNEL_ENVELOPE_VERSION,  sample: /* … */, accept: /* … */ },
     Gated { kind: "ChannelResponse", supported: CHANNEL_ENVELOPE_VERSION,  sample: /* … */, accept: /* … */ },
     Gated { kind: "HookPacket",      supported: HOOK_PACKET_VERSION,       sample: /* … */, accept: /* … */ },  // omni's own
+    Gated { kind: "AdaptiveState",   supported: ADAPTIVE_STATE_VERSION,    sample: /* … */, accept: /* … */ },  // omni's own
 ];
 ```
 
@@ -63,16 +64,10 @@ enumerate what it covers cannot certify that it covers everything.
 
 ## The context channel — deployed, do not redefine
 
-**Directory:** `/srv/m-sda/unifur/interop/`
-**Protocol:** `unifur-subnext-interop`, version 1
-**Contract document:** `contract.json` in that directory, generated from the same
-constants the code enforces so it cannot drift
-
-These shapes are **already deployed at version 1 on both sides**, pinned in
-`contract.json`, and guarded by a cross-repo drift test on the subnext side.
-`omni` implements them; it does not fork them. Forking the struct would create a
-second shape that is correct today and silently incompatible after the next
-bump.
+The file channel uses `unifur-subnext-interop` version 1. Unifur generates the
+workspace `contract.json` from its protocol implementation. The deployment
+directory is `/srv/m-sda/unifur/interop/`. Local runs take a channel directory
+explicitly. [Generated contract](../interop/contract.json)
 
 | Message | Fields | Version |
 |---|---|---|
@@ -89,12 +84,20 @@ sent by omni: its corpus is built by the indexer, not by a put, and the memory
 log belongs to the peer. They are implemented so a message a peer *does* send is
 recognised and version-checked rather than reinterpreted by accident.
 
-`omni` adds one message of its own:
+`omni` adds two messages of its own:
 
 | Message | Fields | Version |
 |---|---|---|
 | `HookPacket` | `version`, `profile`, `summary`, `episodes`, `signals` | 1 |
 | `HookEpisode` | `task_id`, `score`, `status`, `turns`, `transcript` | — |
+| `AdaptiveState` | `version`, `failures`, `completed` | 1 |
+
+`AdaptiveState` is the adaptive harness's local state file,
+`WORKSPACE/.omni/harness.json`, written by `omni harness` and the terminal
+session. No peer reads or writes it. `scripts/verify-deployed-interop.sh` and
+`scripts/verify-workspace-context.py` list both messages in
+`OMNI_OWN_MESSAGES`, and `omni-verify peer-contract` never asks a peer for
+either, so the comparison with Unifur's generated contract skips them.
 
 ### File-channel rules
 
@@ -107,6 +110,25 @@ recognised and version-checked rather than reinterpreted by accident.
   Certificate: `contract/ids_cannot_escape_the_channel`, with
   `contract/ids_match_the_deployed_alphabet` as its control in the other
   direction.
+
+Run `omni context-respond CHANNEL DCR STORE [BUDGET]` to scan pending requests.
+Omni checks the envelope, nested query version, and filename ID before asking
+Subnext for its compact evidence. Queries that fail leave their response files
+absent. A successful lookup with no evidence publishes an empty hit list.
+Replies are published atomically and existing replies are preserved.
+
+From the Omni checkout, run `scripts/verify-cross-repo.sh --workspace --self-test`
+with the sibling Subnext and Unifur checkouts available. It regenerates the
+contract, compares six shared message shapes with Omni's typed serialization,
+and exercises the responder against a temporary Subnext store.
+`scripts/verify-cross-repo.sh --strict` runs the live gate described under
+[DCR identity](#dcr-identity). Use `--deployed --strict` to audit the
+historical machine paths and vendored port.
+Run the Unifur exporter from its checkout to regenerate the workspace file.
+
+```bash
+cargo run --locked --release --example interop_contract -- ../omni/interop
+```
 
 ### Two things about `ContextHit` worth knowing before you use it
 
@@ -217,6 +239,75 @@ the enabled inference server through its existing OpenAI-compatible client.
 The server owns the acceptance algorithm and draft metrics.
 [Reference pair](https://huggingface.co/z-lab/Qwen3.5-4B-DFlash)
 
+### Expert-module stores
+
+`omni model nina --binary DBLOCKS --modules STORE` serves a Unifur
+expert-module store instead of a single generator. The store's
+`manifest.json` indexes the base and every expert file with its own sha256.
+Omni reads it, builds the store identity below, and adds the Subnext working
+set exactly as the native route does when `--dcr` and `--context-store` are
+given. It then runs `dblocks nina chat --json --no-context --modules=STORE
+--root=DIR --domain=… --max-new-tokens=N --prompt=…` and lets Unifur select
+and compose the base and expert.
+
+- `--domain` is `auto` (default) or a list of `box/key` names in lowercase
+  letters, digits, `_` and `-`, such as `coding/rust` or
+  `coding/js_ts,cybersecurity/web_security`. An explicit list wins over
+  classification.
+- `--domain-file` passes up to eight workspace file names (1 to 512 bytes, no
+  control characters) as routing hints. Omni does not read these files.
+- `--route-threshold P` (`0` to `1`) is forwarded to Unifur. Below it the base
+  serves alone.
+- `--max-new-tokens N` (1 to 1024, default 64) and the byte prompt must fit in
+  the store's `student_config.context` window. The prompt width is the window
+  minus `N + 1`.
+- `--nina-root DIR` is Unifur's working directory. It defaults to
+  `omni-nina-modules` in the system temporary directory.
+- The single-checkpoint flags (`--generator`, `--tokenizer`,
+  `--decode-policy`, `--compare-decode-policy`, `--backend`) are refused with
+  `--modules`. The module flags are refused without it.
+
+Unifur must answer with schema `nina-chat/1`, a text `answer` and a
+`served_by` object. Omni compares `served_by.manifest_sha256` with the digest
+it checked before serving. A different manifest is refused as a store that
+changed between the pin check and serving. The response carries
+`generation`, `context` (retrieval requested, hit count, used IDs, prefix
+bytes), `served_by` and `store_identity`.
+
+The store identity is a `BackendIdentity`, so a route can pin a store like any
+other backend:
+
+| Field | Value |
+|---|---|
+| `model_digest` | sha256 of `manifest.json`; any change to the store changes it |
+| `config_digest` | canonical digest of the base `student_config` |
+| `tokenizer_digest` | absent |
+| `context_len` | `student_config.context` |
+| `profile` | `runtime: unifur-modules`, `layout: minimal`, `domain`, `modules.base_digest`, and one `modules.expert.<contract_domain>` digest per stored expert |
+
+`--registry R --route NAME` checks that pin before the question is read.
+Each profile entry the pin names must match; a pin can therefore name only
+the experts it relies on.
+The served answer then gets the same `route` attribution and opt-in
+abstention as the native route.
+
+`omni-model-peregrine` reaches the same stores through
+`peregrine-serve --nina-modules`. `nina_request` builds a request for a
+`nina/auto` or `nina/BOX/KEY` model and adds the optional `domain` and
+`domain_files` extension fields. `DomainHint` keeps the four workspace files
+most recently touched, newest first. `Compatible::with_domain_hint` sends the
+hint only to the Peregrine provider; an empty hint leaves the request
+byte-identical. `Peregrine::send_with_body` returns the whole response body
+and `nina_provenance` reads its `nina_modules` serving record. The client no
+longer follows redirects. `omni tui --domain` uses this path.
+
+The end-to-end test `crates/omni-model-peregrine/tests/nina_modules_e2e.rs`
+builds a fixture store with `dblocks student fixture-store`, starts
+`peregrine-serve` on loopback, and checks which expert served for explicit,
+auto-detected, file-hinted and below-threshold requests. It runs only when
+`OMNI_NINA_E2E_DBLOCKS` and `OMNI_NINA_E2E_PEREGRINE` name built binaries.
+Without them it reports on stderr that it did not run, and passes.
+
 ### DCR identity
 
 Build the `dcr` binary from the Subnext checkout beside Omni. Run
@@ -231,6 +322,11 @@ file-channel requests from a scoped Subnext store. The command validates the
 request versions and filenames, caps each response at the requested hit
 count, and publishes each response once. Repeated invocations can pick up
 new requests without rewriting existing responses.
+
+Omni links the sibling Subnext checkout for its DCR working set. The file
+responder reads the specified Subnext store through the compact CLI.
+Peregrine's `COLI_CTX=1` plane is per-request and stateless. Omni's working
+set is per-session and uses its own store.
 
 ## The harness-edit seam — Harness-R1
 
@@ -267,6 +363,114 @@ omni folds the resolved knob set into the identity hash, because a "matched
 baseline" that differs in one field while sharing an identity is worse than an
 unmatched one — it looks paired.
 
+### Scripted rollouts
+
+`omni rollout --out rollout.json` evaluates the built-in patch against the
+demo. `--tasks-file PATH` accepts a local JSON fixture with `version: 1` and a
+`tasks` array. Each task has `input` text and an ordered `steps` array. Each
+step specifies a `tool`, a finite `credit`, and optional `fallback` and
+`requires` action names. A task has six turns to complete. The gate evaluates
+every attempted action, including a fallback. Exact duplicates are refused.
+Task IDs include the input, ordered steps, runner version, and turn budget.
+Records written before playbook identity pinning remain readable with their
+original IDs.
+
+Pass `--patch-file PATH` or `--patch-stdin` for a declarative JSON patch.
+The optional `--packet-out PATH` saves the versioned baseline failure packet.
+It counts `loop` and `aborted` episodes as `status:loop` and `status:aborted`.
+`--graph-out PATH` saves the patched arm's decisions. Primary actions appear
+even when queued and fallbacks appear when attempted. Blocked nodes carry the
+gate's reason. Each output is written atomically. Keep output paths distinct
+from each other and from your inputs.
+
+A refused patch writes a record with `installed: false`, zero matched tasks,
+and a refusal reason. It leaves the graph path untouched and exits with
+status 1. Status 0 means the patch installed and the requested outputs were
+written. Use the reward and matched count to assess its effect. Status 2
+indicates invalid CLI arguments.
+
+| Hook | Available matchers | Effects |
+| --- | --- | --- |
+| `on_init` | `always`, `signal_at_least` | `remember`, `annotate` |
+| `make_pre_hint` | `always`, `signal_at_least` | `inject_hint` |
+| `on_before_action` | `always`, `status_equals` and `transcript_contains` on the tool name | `deny` |
+| `on_post_step` | `always`, `status_equals`, `transcript_contains`, `turns_at_least` on the current episode | `remember`, `annotate`, `abort` |
+
+Post-step hooks see every turn. The status is `running` after progress with
+more turns and steps remaining, `loop` on a stall or when the budget runs out,
+and `done` on completion. An abort ends the episode as `aborted`. The scripted
+agent runs the pre-hint hook and uses its fixed playbook for actions.
+
+## Route qualification and attribution
+
+Three questions stay separate. `omni-eval::route` owns all three.
+
+1. Transport and provenance. The backend's identity must match the route
+   pin before anything is served: model digest, config digest, tokenizer
+   digest, context length and every pinned inference knob. A mismatch is a
+   loud error, because an incompatible serving route otherwise looks like
+   bad weights.
+2. Capability. A route is `qualified` only when functional held-out
+   evidence clears its declared floor. The evidence must cover the pinned
+   checkpoint, come from the provider that answers on the route, and use
+   the floor's metric. Training markers, completion losses, smoke runs and
+   dev-selection scores never qualify a route. Every other route is
+   `research-demo`.
+3. Attribution. Every routed answer records the route, its effective
+   designation and the reasons for it. It also records the model digest,
+   the inference profile, the answering provider (`raw_model`,
+   `exact_solver`, `assisted_reference` or `fallback`), any fallback taken,
+   the backend confidence and the abstention state.
+
+The registry is a JSON file with `version: 1`. A missing version or any other
+value is refused. Digests are `sha256:<hex>`. Bare 64-character hex is also
+accepted, which matches the review digests that other pipelines record.
+
+```json
+{"version": 1, "routes": [{
+  "name": "nina", "provider": "raw_model", "designation": "research-demo",
+  "pin": {"model_digest": "sha256:…", "config_digest": "sha256:…", "tokenizer_digest": "sha256:…",
+          "context_len": 256, "profile": {"decode": "greedy-t0", "backend": "default"}},
+  "floor": {"metric": "exact-through-eos", "min_accuracy": 0.5, "min_cases": 500},
+  "evidence": {"kind": "functional_heldout", "metric": "exact-through-eos", "dataset_digest": "sha256:…",
+               "model_digest": "sha256:…", "provider": "raw_model",
+               "outcomes": {"correct": 41, "wrong": 1286, "abstained": 0, "error": 0, "unsupported": 0}},
+  "abstain": {"threshold": 0.62, "tuned_on": "sha256:<dev set>", "target_risk": 0.1}
+}]}
+```
+
+`omni model nina … --registry R --route NAME` checks the pin, then serves and
+adds a `route` block to the response. Without both flags, the output stays
+byte-for-byte unchanged. An answer below the route's opt-in abstain threshold
+moves to `withheld_generation`, and `generation` becomes `null`. If the backend
+reports no score, the abstention state is `unavailable`. A missing score is
+never invented.
+
+`omni route eval` writes a `Scorecard` with `version: 1`. Every sampled ID has
+exactly one outcome: `correct`, `wrong`, `abstained`, `error` or `unsupported`.
+Every ID also names its provider. Provider, domain and macro tallies are
+recomputed from the rows on every read. A file whose summary disagrees with its
+rows is refused. No field merges providers. Abstain thresholds are tuned on a
+dev scorecard (`omni route tune`). Each threshold records its dev digest and is
+refused on that set. `omni route fallback-plan` chooses a lexical fallback per
+domain on dev.
+
+`omni-loop::lifecycle` stores `running`, `complete`, `failed` or `interrupted`
+with a heartbeat and the last durable step. A reader derives `stale` from its
+own policy and never writes it. A `running` record whose owner process is gone
+is shown as `interrupted`. Use `omni lifecycle PATH` to read the derived state.
+`omni route eval --lifecycle PATH` keeps the heartbeat.
+
+`omni readiness` keeps four signals separate: syntax (`cargo check`),
+behaviour (`cargo test` over the workspace's own tests), review and human
+approval. Both cargo runs execute in the bubblewrap snapshot. Code is ready only
+when all four pass. A compile or link failure means behaviour was not
+measured. It does not count as a failing test.
+
+`omni tui --audit-refusals` adds refused, unapprovable and declined actions to
+`.omni/actions.jsonl` with the gate kind and reason. Without the flag, existing
+audit files keep their shape.
+
 ## What is not true yet
 
 Stated plainly because rule 10 requires it. Items **crossed off** have had
@@ -299,26 +503,25 @@ of a cached copy think they were never claimed.
   on failure, four grep-reducible markers, tears down its own subprocess
   and tempdir. Not yet added to AGENTS.md's standing gate list — a
   review conversation, not a bookkeeping one.
+- **Route records are not certified by `omni verify`.** `RouteRegistry`,
+  `Scorecard` and `RunLifecycle` gate their own versions and have unit tests.
+  They are not yet rows in `omni-verify`'s `records` group. Adding them would
+  change the certificate count that `omni verify` prints. Omni serves the
+  native `nina` route and expert-module stores (`--modules`). The
+  `nina-assisted`, `nina-chat` and other suite routes are served elsewhere and
+  do not yet read this registry.
+- **The module-store end-to-end test is opt-in.** `nina_modules_e2e` needs
+  `dblocks` and `peregrine-serve` binaries built from the sibling checkouts.
+  `cargo test --workspace` without them reports on stderr that the test did
+  not run and counts it as passed. Expert selection quality is Unifur's
+  claim; Omni checks only which store and expert served.
 - **There is no harness engineer model.** `HookPacket` exists and is
   tested; the thing that reads one and emits a patch does not. Every
   current patch is hand-authored or hand-seeded.
-- **The hooks are built; nothing hosts them yet.** `omni-hook` exists: a
-  harness-engineer patch is a declarative rule set (not model-written
-  code — the interpreter design that would have needed `unsafe` was
-  removed), parsed, validated against budgets at install, and hosted at
-  the four lifecycle positions (`on_init`, `make_pre_hint`,
-  `on_before_action`, `on_post_step`) I/O-free and deterministically.
-  `on_before_action` implements `omni_model::Gate` pure, so a dry-run
-  verdict is the dispatch verdict. Still not true: no harness-engineer
-  model exists (every current patch is hand-authored), and the rollout
-  that feeds rewards is scripted (`omni-loop::rollout`) —
-  demonstration-grade, not evidence-grade. True now:
-  **rewards are being computed and written to disk** —
-  `omni rollout --out <path>` runs the demo baseline, evaluates a patch
-  (built-in or `--patch-file`), and writes a versioned
-  `RolloutRecord` JSON via `omni_core::write_atomic` (five tests:
-  round-trip, missing-version refused, wrong-version refused,
-  non-object-top-level refused, refused-patch still records).
+- **Rollout rewards come from scripted evaluations.** `omni-loop::rollout`
+  hosts the four hook positions and computes rewards from the playbooks.
+  `omni rollout` writes versioned results for those comparisons. Live model
+  evaluation remains unimplemented.
 - ~~**`omni-model-unifur` will not work.**~~ **Partially closed.**
   Code side: with `--features dblocks`, `Dblocks` implements
   `omni_model::Model` by shelling out to a built `dblocks lm generate`
@@ -346,8 +549,9 @@ of a cached copy think they were never claimed.
   `node_count`/`edge_count`/`last_round` that are checked against the
   embedded graph body (so a silent `BTreeMap` truncation on replay is
   caught at read time, not hours later as a drift). `omni rollout
-  --graph-out <path>` writes an 8-node / 6-edge snapshot (2 assets, 6
-  actions, Requires edges) built from the patched episodes.
+  --graph-out <path>` writes the patched arm's decisions. The demo with
+  its built-in patch has two assets, six primary actions, and two
+  attempted fallbacks, with a `Requires` edge per action.
   What is *still* not true: the graph writer parses transcripts
   post-hoc rather than observing hook calls directly. A richer writer
   is the obvious follow-up.

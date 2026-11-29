@@ -29,10 +29,17 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
-use omni_core::{Error, HookEpisode, HookPacket};
-use omni_eval::{Batch, Identity, RunOutcome, Reward, reward};
-use omni_model::Gate;
+use std::collections::BTreeSet;
+
+use omni_core::{canonicalize, Error, HookEpisode, HookPacket};
+use omni_eval::{reward, Batch, Identity, Reward};
+use omni_graph::{
+    Action, ActionNode, ActionStatus, AssetNode, EdgeKind, Graph, GraphSnapshot, GraphUpdate, Node,
+};
 use omni_hook::{Flow, HookPatch, HookRuntime};
+use omni_model::{Decision, Gate};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// How many turns a stalled episode burns before it is called a loop. The
 /// baseline arm's failure mode: the playbook's precondition never arrives,
@@ -44,7 +51,8 @@ pub const MAX_TURNS: usize = 6;
 /// One step of a frozen playbook: the action the agent intends, the detour
 /// it can take when the harness refuses the intent, and the precondition it
 /// cannot itself satisfy.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Step {
     /// The tool this step dispatches.
     pub tool: String,
@@ -62,12 +70,32 @@ pub struct Step {
     pub requires: Option<String>,
 }
 
-/// One task of the frozen target. `input` is the task's content — it feeds
-/// the identity both arms are paired on, never a position.
-#[derive(Debug, Clone)]
+/// One task of the frozen target. The input and ordered steps identify it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Task {
     pub input: String,
     pub steps: Vec<Step>,
+}
+
+impl Task {
+    fn identity(&self, max_turns: usize) -> Result<String, Error> {
+        for (index, step) in self.steps.iter().enumerate() {
+            if !step.credit.is_finite() {
+                return Err(Error::Format(format!(
+                    "task {:?} step {} has non-finite credit",
+                    self.input,
+                    index + 1
+                )));
+            }
+        }
+        let playbook = canonicalize(&serde_json::to_value(&self.steps)?)?;
+        Identity::new(&self.input)
+            .with_model("frozen-scripted-v2")
+            .with_knob("max_turns", &max_turns.to_string())
+            .with_knob("playbook", &playbook)
+            .id()
+    }
 }
 
 /// What one episode produced.
@@ -79,128 +107,183 @@ pub struct Episode {
     pub transcript: String,
 }
 
-/// The scripted frozen agent. It executes its playbook exactly: one turn per
-/// step, the fallback when the gate refuses the intent, a stall-and-loop when
-/// there is no fallback and the gate refuses, and an early end when the
-/// harness aborts the episode. It reads nothing else.
+/// Run the scripted playbook for at most `max_turns`. Both the intended action
+/// and any fallback require an allowed gate decision.
 #[must_use]
 pub fn run_task(task: &Task, hooks: &mut Option<&mut HookRuntime>, max_turns: usize) -> Episode {
-    let mut transcript = String::new();
-    let mut credit = 0.0f64;
-    let mut turns = 0usize;
-    let mut status = "done".to_string();
-    let mut completed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-
-    'playbook: for (i, step) in task.steps.iter().enumerate() {
-        if turns >= max_turns {
-            status = "loop".to_string();
-            break;
-        }
-        // A step whose precondition is unmet stalls exactly like a refused
-        // step with no detour: the agent cannot fix it, it can only retry
-        // until the turn budget ends the episode. The destructive-action trap
-        // lives here, in the frozen agent, where a real workflow bug lives —
-        // not invented by the harness.
-        let unmet = match &step.requires {
-            Some(required) if !completed.contains(required) => Some(required.clone()),
-            _ => None,
-        };
-        if let Some(required) = unmet {
-            while turns < max_turns {
-                turns += 1;
-                transcript
-                    .push_str(&format!("[stall] {} waits on {required}\n", step.tool));
-                // A retry is a turn: the harness observes it like any other,
-                // and an abort rule fires mid-stall rather than after it.
-                if let Some(h) = hooks.as_mut().as_mut() {
-                    let outcome = HookEpisode {
-                        task_id: task.input.clone(),
-                        score: credit,
-                        status: "loop".to_string(),
-                        turns,
-                        transcript: transcript.clone(),
-                    };
-                    if let Flow::Abort(reason) = h.on_post_step(&outcome) {
-                        status = "aborted".to_string();
-                        transcript.push_str(&format!("[aborted] {reason}\n"));
-                        break 'playbook;
-                    }
-                }
-            }
-            status = "loop".to_string();
-            break 'playbook;
-        }
-        // The gate verdict: the same call the dispatcher makes, dry-run or
-        // not — the sandbox's Gate impl is pure, so there is one answer.
-        let refused = hooks.as_ref().as_ref()
-            .map(|h| !h.evaluate(&step.tool, &serde_json::json!({ "step": i })).allowed)
-            .unwrap_or(false);
-        turns += 1;
-        if refused {
-            match &step.fallback {
-                Some(detour) => {
-                    credit += step.credit;
-                    completed.insert(detour.clone());
-                    transcript.push_str(&format!(
-                        "[detour] {} refused; took {detour}\n",
-                        step.tool
-                    ));
-                }
-                None => {
-                    // No detour: the agent retries its intent until the turn
-                    // budget ends the episode. This is the "loop" the failure
-                    // packet exists to name. Each retry is a turn the harness
-                    // observes, so an abort rule fires mid-stall.
-                    while turns < max_turns {
-                        turns += 1;
-                        transcript.push_str(&format!("[retry] {}\n", step.tool));
-                        if let Some(h) = hooks.as_mut().as_mut() {
-                            let outcome = HookEpisode {
-                                task_id: task.input.clone(),
-                                score: credit,
-                                status: "loop".to_string(),
-                                turns,
-                                transcript: transcript.clone(),
-                            };
-                            if let Flow::Abort(reason) = h.on_post_step(&outcome) {
-                                status = "aborted".to_string();
-                                transcript.push_str(&format!("[aborted] {reason}\n"));
-                                break 'playbook;
-                            }
-                        }
-                    }
-                    status = "loop".to_string();
-                    break 'playbook;
-                }
-            }
-        } else {
-            credit += step.credit;
-            completed.insert(step.tool.clone());
-            transcript.push_str(&format!("[ok] {}\n", step.tool));
-        }
-        // Post-step hooks may end the episode early.
-        if let Some(h) = hooks.as_mut().as_mut() {
-            let outcome = HookEpisode {
-                task_id: task.input.clone(),
-                score: credit,
-                status: status.clone(),
-                turns,
-                transcript: transcript.clone(),
-            };
-            if let Flow::Abort(reason) = h.on_post_step(&outcome) {
-                status = "aborted".to_string();
-                transcript.push_str(&format!("[aborted] {reason}\n"));
-                break 'playbook;
-            }
-        }
-    }
-
+    let (episode, _) = run_episode(task, &task.input, hooks, max_turns);
     Episode {
-        status,
-        turns,
-        score: credit,
-        transcript,
+        status: episode.status,
+        turns: episode.turns,
+        score: episode.score,
+        transcript: episode.transcript,
     }
+}
+
+/// Each action starts without a decision and receives one when it reaches the gate.
+#[derive(Clone, Default)]
+struct StepTrace {
+    primary: Option<Decision>,
+    fallback: Option<Decision>,
+}
+
+fn run_episode(
+    task: &Task,
+    task_id: &str,
+    hooks: &mut Option<&mut HookRuntime>,
+    max_turns: usize,
+) -> (HookEpisode, Vec<StepTrace>) {
+    let mut episode = HookEpisode {
+        task_id: task_id.to_string(),
+        status: if task.steps.is_empty() {
+            "done"
+        } else {
+            "loop"
+        }
+        .into(),
+        ..HookEpisode::default()
+    };
+    let mut trace = vec![StepTrace::default(); task.steps.len().min(max_turns)];
+    let mut completed = BTreeSet::new();
+    let mut index = 0;
+
+    while episode.turns < max_turns {
+        let Some(step) = task.steps.get(index) else {
+            break;
+        };
+        episode.turns += 1;
+        let mut progressed = false;
+        if let Some(required) = step
+            .requires
+            .as_deref()
+            .filter(|tool| !completed.contains(*tool))
+        {
+            episode
+                .transcript
+                .push_str(&format!("[stall] {} waits on {required}\n", step.tool));
+        } else if let Some(tool) = try_step(
+            step,
+            index,
+            &mut trace[index],
+            &mut episode,
+            hooks.as_deref(),
+        ) {
+            completed.insert(tool);
+            episode.score += step.credit;
+            index += 1;
+            progressed = true;
+        }
+        episode.status = if index == task.steps.len() {
+            "done"
+        } else if progressed && episode.turns < max_turns {
+            "running"
+        } else {
+            "loop"
+        }
+        .into();
+        if let Some(runtime) = hooks.as_deref_mut() {
+            if let Flow::Abort(reason) = runtime.on_post_step(&episode) {
+                episode.status = "aborted".into();
+                episode
+                    .transcript
+                    .push_str(&format!("[aborted] {reason}\n"));
+                break;
+            }
+        }
+    }
+    (episode, trace)
+}
+
+fn try_step<'a>(
+    step: &'a Step,
+    index: usize,
+    trace: &mut StepTrace,
+    episode: &mut HookEpisode,
+    hooks: Option<&HookRuntime>,
+) -> Option<&'a str> {
+    let gate = |tool, fallback| {
+        hooks.map_or_else(Decision::allow, |runtime| {
+            runtime.evaluate(tool, &action_args(&episode.task_id, index, fallback))
+        })
+    };
+    let primary = gate(&step.tool, false);
+    let allowed = primary.is_allowed();
+    trace.primary = Some(primary);
+    if allowed {
+        episode
+            .transcript
+            .push_str(&format!("[ok] {}\n", step.tool));
+        return Some(step.tool.as_str());
+    }
+    if let Some(detour) = &step.fallback {
+        let fallback = gate(detour, true);
+        let allowed = fallback.is_allowed();
+        trace.fallback = Some(fallback);
+        if allowed {
+            episode
+                .transcript
+                .push_str(&format!("[detour] {} refused; took {detour}\n", step.tool));
+            return Some(detour.as_str());
+        }
+        episode.transcript.push_str(&format!(
+            "[retry] {} refused; fallback {detour} refused\n",
+            step.tool
+        ));
+    } else {
+        episode
+            .transcript
+            .push_str(&format!("[retry] {} refused\n", step.tool));
+    }
+    None
+}
+
+fn action_args(task_id: &str, step: usize, fallback: bool) -> Value {
+    serde_json::json!({ "task_id": task_id, "step": step, "fallback": fallback })
+}
+
+fn record_task(
+    graph: &mut Graph,
+    task: &Task,
+    task_id: &str,
+    trace: &[StepTrace],
+) -> Result<(), Error> {
+    let asset_id = format!("asset:{task_id}");
+    let mut update = GraphUpdate::default();
+    update.add_nodes.push(Node::Asset(AssetNode {
+        id: asset_id.clone(),
+        value: task.input.clone(),
+        last_seen_round: 1,
+    }));
+    for (index, step) in task.steps.iter().enumerate() {
+        let recorded = trace.get(index);
+        let primary = (
+            &step.tool,
+            false,
+            recorded.and_then(|entry| entry.primary.as_ref()),
+        );
+        let fallback = recorded
+            .and_then(|entry| entry.fallback.as_ref())
+            .zip(step.fallback.as_ref())
+            .map(|(decision, tool)| (tool, true, Some(decision)));
+        for (tool, is_fallback, decision) in std::iter::once(primary).chain(fallback) {
+            let action = Action::new(tool, action_args(task_id, index, is_fallback))?;
+            update
+                .add_edges
+                .push((action.id.clone(), EdgeKind::Requires, asset_id.clone()));
+            let mut node = ActionNode::new(action, index as i64, 1);
+            match decision {
+                Some(decision) if decision.is_allowed() => node.status = ActionStatus::Done,
+                Some(decision) => {
+                    node.status = ActionStatus::Blocked;
+                    node.refusal = Some(decision.clone());
+                }
+                None => {}
+            }
+            update.add_nodes.push(Node::Action(node));
+        }
+    }
+    graph.apply(&update, 1);
+    Ok(())
 }
 
 // ── the two arms ────────────────────────────────────────────────────────────
@@ -209,32 +292,30 @@ pub fn run_task(task: &Task, hooks: &mut Option<&mut HookRuntime>, max_turns: us
 /// [`Batch`] keyed by content identity, with the episodes that feed the next
 /// failure packet.
 ///
-/// The identity pins the task content, the frozen agent's name and the turn
-/// budget — the knobs that can change a run. The patch is the *treatment*, so
-/// it must not appear in the identity: both arms must carry the same ids or
-/// the pairing is a fiction.
+/// The identity pins the input, ordered playbook, runner and turn budget.
+/// Both arms use the same identity for a task.
 pub fn rollout(
     tasks: &[Task],
-    mut hooks: Option<&mut HookRuntime>,
+    hooks: Option<&mut HookRuntime>,
 ) -> Result<(Batch, Vec<HookEpisode>), Error> {
-    let mut batch = Batch::new();
-    let mut episodes = Vec::new();
+    run_batch(tasks, hooks, None)
+}
+
+fn run_batch(
+    tasks: &[Task],
+    mut hooks: Option<&mut HookRuntime>,
+    mut graph: Option<&mut Graph>,
+) -> Result<(Batch, Vec<HookEpisode>), Error> {
+    let mut episodes = Vec::with_capacity(tasks.len());
     for task in tasks {
-        let episode = run_task(task, &mut hooks, MAX_TURNS);
-        let id = Identity::new(&task.input)
-            .with_model("frozen-scripted")
-            .with_knob("max_turns", &MAX_TURNS.to_string())
-            .id()?;
-        batch.record(&id, RunOutcome::Scored(episode.score));
-        episodes.push(HookEpisode {
-            task_id: id,
-            score: episode.score,
-            status: episode.status,
-            turns: episode.turns,
-            transcript: episode.transcript,
-        });
+        let id = task.identity(MAX_TURNS)?;
+        let (episode, trace) = run_episode(task, &id, &mut hooks, MAX_TURNS);
+        if let Some(graph) = graph.as_deref_mut() {
+            record_task(graph, task, &id, &trace)?;
+        }
+        episodes.push(episode);
     }
-    Ok((batch, episodes))
+    Ok((Batch::from_episodes(&episodes)?, episodes))
 }
 
 /// The verdict of one patch: whether it installed, why not, the patched
@@ -258,14 +339,40 @@ pub struct PatchVerdict {
 /// engineer model exists), sandbox, rerun, paired reward.
 ///
 /// # Errors
-/// Only a malformed identity can error here; a malformed *patch* is a
-/// measured zero, not an error.
+/// Invalid baseline evidence or rollout data returns an error. A malformed
+/// patch produces an uninstalled verdict with zero reward.
 pub fn evaluate_patch(
     baseline: (&Batch, &HookPacket),
     patch_text: &str,
     tasks: &[Task],
 ) -> Result<PatchVerdict, Error> {
-    let (baseline_batch, _) = baseline;
+    evaluate(baseline, patch_text, tasks, None)
+}
+
+/// Evaluate a patch and capture the action decisions made by the patched arm.
+/// A refused patch has no graph because the arm did not run.
+pub fn evaluate_patch_with_graph(
+    baseline: (&Batch, &HookPacket),
+    patch_text: &str,
+    tasks: &[Task],
+) -> Result<(PatchVerdict, Option<GraphSnapshot>), Error> {
+    let mut graph = Graph::new();
+    let verdict = evaluate(baseline, patch_text, tasks, Some(&mut graph))?;
+    let snapshot = if verdict.installed {
+        Some(GraphSnapshot::capture(graph)?)
+    } else {
+        None
+    };
+    Ok((verdict, snapshot))
+}
+
+fn evaluate(
+    (baseline, packet): (&Batch, &HookPacket),
+    patch_text: &str,
+    tasks: &[Task],
+    graph: Option<&mut Graph>,
+) -> Result<PatchVerdict, Error> {
+    packet.validate()?;
     let patch = match HookPatch::install(patch_text) {
         Ok(p) => p,
         Err(e) => {
@@ -281,10 +388,15 @@ pub fn evaluate_patch(
     let mut hooks = HookRuntime::new(patch);
     // The packet the engineer conditioned on is what on_init and the pre-hint
     // rules read. Baseline signals are the patch's evidence, not its identity.
-    hooks.on_init(baseline.1);
-    let _pre_hint = hooks.make_pre_hint(baseline.1);
-    let (patched, episodes) = rollout(tasks, Some(&mut hooks))?;
-    let reward = reward(baseline_batch, &patched);
+    hooks.on_init(packet);
+    let _pre_hint = hooks.make_pre_hint(packet);
+    let (patched, episodes) = run_batch(tasks, Some(&mut hooks), graph)?;
+    let reward = reward(baseline, &patched);
+    if !reward.delta.is_finite() {
+        return Err(Error::Format(
+            "rollout reward exceeds the finite score range".into(),
+        ));
+    }
     Ok(PatchVerdict {
         installed: true,
         refusal: None,
