@@ -49,6 +49,7 @@ const GATED: &[Gated] = &[
     Gated { kind: "ChannelRequest",  supported: CHANNEL_ENVELOPE_VERSION,  sample: /* … */, accept: /* … */ },
     Gated { kind: "ChannelResponse", supported: CHANNEL_ENVELOPE_VERSION,  sample: /* … */, accept: /* … */ },
     Gated { kind: "HookPacket",      supported: HOOK_PACKET_VERSION,       sample: /* … */, accept: /* … */ },  // omni's own
+    Gated { kind: "AdaptiveState",   supported: ADAPTIVE_STATE_VERSION,    sample: /* … */, accept: /* … */ },  // omni's own
 ];
 ```
 
@@ -83,12 +84,20 @@ sent by omni: its corpus is built by the indexer, not by a put, and the memory
 log belongs to the peer. They are implemented so a message a peer *does* send is
 recognised and version-checked rather than reinterpreted by accident.
 
-`omni` adds one message of its own:
+`omni` adds two messages of its own:
 
 | Message | Fields | Version |
 |---|---|---|
 | `HookPacket` | `version`, `profile`, `summary`, `episodes`, `signals` | 1 |
 | `HookEpisode` | `task_id`, `score`, `status`, `turns`, `transcript` | — |
+| `AdaptiveState` | `version`, `failures`, `completed` | 1 |
+
+`AdaptiveState` is the adaptive harness's local state file,
+`WORKSPACE/.omni/harness.json`, written by `omni harness` and the terminal
+session. No peer reads or writes it. `scripts/verify-cross-repo.sh` and
+`scripts/verify-workspace-context.py` list both messages in
+`OMNI_OWN_MESSAGES`, so the comparison with Unifur's generated contract
+skips them.
 
 ### File-channel rules
 
@@ -219,6 +228,75 @@ For a compatible target and separately trained DFlash draft, Omni can call
 the enabled inference server through its existing OpenAI-compatible client.
 The server owns the acceptance algorithm and draft metrics.
 [Reference pair](https://huggingface.co/z-lab/Qwen3.5-4B-DFlash)
+
+### Expert-module stores
+
+`omni model nina --binary DBLOCKS --modules STORE` serves a Unifur
+expert-module store instead of a single generator. The store's
+`manifest.json` indexes the base and every expert file with its own sha256.
+Omni reads it, builds the store identity below, and adds the Subnext working
+set exactly as the native route does when `--dcr` and `--context-store` are
+given. It then runs `dblocks nina chat --json --no-context --modules=STORE
+--root=DIR --domain=… --max-new-tokens=N --prompt=…` and lets Unifur select
+and compose the base and expert.
+
+- `--domain` is `auto` (default) or a list of `box/key` names in lowercase
+  letters, digits, `_` and `-`, such as `coding/rust` or
+  `coding/js_ts,cybersecurity/web_security`. An explicit list wins over
+  classification.
+- `--domain-file` passes up to eight workspace file names (1 to 512 bytes, no
+  control characters) as routing hints. Omni does not read these files.
+- `--route-threshold P` (`0` to `1`) is forwarded to Unifur. Below it the base
+  serves alone.
+- `--max-new-tokens N` (1 to 1024, default 64) and the byte prompt must fit in
+  the store's `student_config.context` window. The prompt width is the window
+  minus `N + 1`.
+- `--nina-root DIR` is Unifur's working directory. It defaults to
+  `omni-nina-modules` in the system temporary directory.
+- The single-checkpoint flags (`--generator`, `--tokenizer`,
+  `--decode-policy`, `--compare-decode-policy`, `--backend`) are refused with
+  `--modules`. The module flags are refused without it.
+
+Unifur must answer with schema `nina-chat/1`, a text `answer` and a
+`served_by` object. Omni compares `served_by.manifest_sha256` with the digest
+it checked before serving. A different manifest is refused as a store that
+changed between the pin check and serving. The response carries
+`generation`, `context` (retrieval requested, hit count, used IDs, prefix
+bytes), `served_by` and `store_identity`.
+
+The store identity is a `BackendIdentity`, so a route can pin a store like any
+other backend:
+
+| Field | Value |
+|---|---|
+| `model_digest` | sha256 of `manifest.json`; any change to the store changes it |
+| `config_digest` | canonical digest of the base `student_config` |
+| `tokenizer_digest` | absent |
+| `context_len` | `student_config.context` |
+| `profile` | `runtime: unifur-modules`, `layout: minimal`, `domain`, `modules.base_digest`, and one `modules.expert.<contract_domain>` digest per stored expert |
+
+`--registry R --route NAME` checks that pin before the question is read.
+Each profile entry the pin names must match; a pin can therefore name only
+the experts it relies on.
+The served answer then gets the same `route` attribution and opt-in
+abstention as the native route.
+
+`omni-model-peregrine` reaches the same stores through
+`peregrine-serve --nina-modules`. `nina_request` builds a request for a
+`nina/auto` or `nina/BOX/KEY` model and adds the optional `domain` and
+`domain_files` extension fields. `DomainHint` keeps the four workspace files
+most recently touched, newest first. `Compatible::with_domain_hint` sends the
+hint only to the Peregrine provider; an empty hint leaves the request
+byte-identical. `Peregrine::send_with_body` returns the whole response body
+and `nina_provenance` reads its `nina_modules` serving record. The client no
+longer follows redirects. `omni tui --domain` uses this path.
+
+The end-to-end test `crates/omni-model-peregrine/tests/nina_modules_e2e.rs`
+builds a fixture store with `dblocks student fixture-store`, starts
+`peregrine-serve` on loopback, and checks which expert served for explicit,
+auto-detected, file-hinted and below-threshold requests. It runs only when
+`OMNI_NINA_E2E_DBLOCKS` and `OMNI_NINA_E2E_PEREGRINE` name built binaries.
+Without them it reports on stderr that it did not run, and passes.
 
 ### DCR identity
 
@@ -406,8 +484,14 @@ of a cached copy think they were never claimed.
   `Scorecard` and `RunLifecycle` gate their own versions and have unit tests.
   They are not yet rows in `omni-verify`'s `records` group. Adding them would
   change the certificate count that `omni verify` prints. Omni serves the
-  native `nina` route. The `nina-assisted`, `nina-chat` and other suite routes
-  are served elsewhere and do not yet read this registry.
+  native `nina` route and expert-module stores (`--modules`). The
+  `nina-assisted`, `nina-chat` and other suite routes are served elsewhere and
+  do not yet read this registry.
+- **The module-store end-to-end test is opt-in.** `nina_modules_e2e` needs
+  `dblocks` and `peregrine-serve` binaries built from the sibling checkouts.
+  `cargo test --workspace` without them reports on stderr that the test did
+  not run and counts it as passed. Expert selection quality is Unifur's
+  claim; Omni checks only which store and expert served.
 - **There is no harness engineer model.** `HookPacket` exists and is
   tested; the thing that reads one and emits a patch does not. Every
   current patch is hand-authored or hand-seeded.

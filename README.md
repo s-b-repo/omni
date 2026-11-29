@@ -71,6 +71,85 @@ Use `--compare-decode-policy` to run a decode policy and its greedy control
 with the same Subnext evidence. The result includes both reports and their
 text agreement.
 
+## Nina expert-module stores
+
+`omni model nina --binary DBLOCKS --modules STORE` serves a Unifur
+expert-module store: the base model plus the expert that the domain selects.
+Omni reads the store's `manifest.json`, adds the same optional Subnext working
+set as the native route, and calls `dblocks nina chat --modules --json`.
+
+```sh
+echo "Why does this borrow fail?" | omni model nina \
+  --binary path/to/dblocks --modules path/to/store --domain coding/rust
+```
+
+- `--domain auto` (the default) lets Unifur classify the question. An explicit
+  `BOX/KEY[,BOX/KEY…]` list (lowercase, for example `coding/rust`) wins over
+  classification.
+- `--domain-file PATH` (up to eight) names workspace files as routing hints.
+  `--route-threshold P` in `[0, 1]` sets the confidence below which the base
+  serves alone. `--max-new-tokens N` (1 to 1024, default 64) must leave room
+  in the store's context window. `--nina-root DIR` sets Unifur's working
+  directory (default: a temporary `omni-nina-modules` directory).
+- The response names the store and expert that served (`served_by`) and the
+  store identity that was checked. An answer whose served manifest digest
+  differs from the checked one is refused.
+- `--registry R --route NAME` checks the store against the route pin before
+  serving: the manifest digest, the config digest and any base or expert
+  digests the pin names.
+  [Module-store contract](docs/CONTRACT.md#expert-module-stores)
+
+`--generator`, `--tokenizer`, `--decode-policy`, `--compare-decode-policy` and
+`--backend` do not apply with `--modules`. This path needs Unifur's
+`dblocks nina chat --modules` and a module store built by Unifur.
+
+## Terminal agent
+
+`omni tui --provider NAME --model MODEL [--workspace PATH]` runs a
+line-oriented coding session with bounded tool rounds. `omni providers` lists
+the presets (`peregrine`, `ollama`, hosted OpenAI-compatible services and
+`custom`) and the environment variable each one reads its key from. A custom
+provider needs `--url`. Remote endpoints must use HTTPS. Omni never falls back
+to another provider.
+
+The session can list and read workspace files, check spelling, audit code and
+inspect project manifests. Edits, file creation, decoding and sandboxed Rust
+checks run only after you type `approve CALL_ID` in a real terminal. Piped
+sessions decline every approval. No shell tool is installed. Rust checks need
+Linux bubblewrap, `prlimit`, `timeout` and a cached toolchain, and have no
+unsandboxed fallback. Session feedback, the audit log, the stop marker and
+exported candidates live under `WORKSPACE/.omni/`. Create `.omni/STOP` from
+another terminal to stop further dispatch.
+
+With `--provider peregrine` and a `nina/…` model (a Peregrine server started
+with `--nina-modules`), every request carries `--domain` and the workspace
+files the agent last touched as routing hints. Other providers never receive
+these fields. Run `omni tui --help` for the slash commands and limits.
+
+## Offline review and harness candidates
+
+These commands do not contact a model provider.
+
+- `omni audit [--workspace PATH] [--path RELATIVE_PATH] [--json]` reviews
+  bounded source text for panicking extraction, ignored errors, silent
+  exceptions, destructive commands and encoded content. The checks are lexical
+  heuristics. It exits 1 on findings, skipped inputs or zero scanned files.
+- `omni harness [--workspace PATH] [--packet PATH] [--patch-out PATH]` imports
+  failure statuses from a `HookPacket`, updates the adaptive state in
+  `.omni/harness.json`, and can export a validated declarative patch. An
+  exported candidate is unmeasured. Score it with `omni rollout` before
+  crediting an improvement.
+
+## Route qualification
+
+`omni route` (`list`, `check`, `pin`, `eval`, `reconcile`, `tune`,
+`fallback-plan`) keeps a versioned route registry, checks backend pins and
+writes per-case scorecards. `omni lifecycle PATH` reads a run's derived state.
+`omni readiness` reports syntax, behaviour, review and approval as four
+separate signals from a sandboxed `cargo check` and `cargo test`. `omni help`
+does not list these three commands yet. Each has its own `--help`.
+[Contract](docs/CONTRACT.md#route-qualification-and-attribution)
+
 ## Related repositories
 
 - subnext (context runtime): https://github.com/s-b-repo/subnext
