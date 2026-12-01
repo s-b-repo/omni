@@ -19,9 +19,12 @@ omni-model = { workspace = true }
 # (`src/interop.rs` is untracked there). The build is therefore reproducible
 # from the tree, not from a commit. See docs/CONTRACT.md.
 #
-# Four levels up, not three: this manifest lives at `<root>/crates/omni-ctx`,
-# so `../../../..` is `/home/cortix/Downloads`. The sibling
-# `/home/cortix/Downloads/inc/subnext` is one commit behind and is NOT it.
-dcr = { path = "../../../../subnext" }
+# Vendored, not a path into a sibling checkout: the original entry pointed four
+# levels up at a specific machine's directory structure, so the workspace could
+# only build there. vendor/dcr is the Dynamic Context Runtime (the `dcr` crate)
+# as published by s-b-repo/subnext, at commit dd2c13c. dcr declares no
+# dependencies of its own, so a vendored copy is a faithful substitution rather
+# than a fork that can drift.
+dcr = { path = "../../vendor/dcr" }
 serde = { workspace = true }
 serde_json = { workspace = true }
