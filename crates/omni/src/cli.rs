@@ -87,12 +87,13 @@ SUBCOMMANDS
     contract [--json]              print the cross-process contracts this build speaks
     context-respond CHANNEL DCR STORE [BUDGET]
                                    answer pending file-channel queries using Subnext
-    model peregrine [--url U] [--key K] [--complete] [--stream]
-                                   show the exact request this build would send,
-                                   then try /health on the server. --complete
-                                   makes the call; --stream makes it as a
-                                   streaming call (implies --complete) and
-                                   prints deltas as they arrive.
+    model peregrine [--url U] [--key K] [--model NAME] [--prompt S]
+                    [--max-tokens N] [--complete] [--stream]
+                                   Use --model nina/auto for Nina module routing.
+                                   The default prompt asks for exactly 'ok'.
+                                   Print the request and probe /health.
+                                   --complete sends the request. --stream
+                                   implies --complete and prints each delta.
     model unifur --binary P --checkpoint P [--complete] [--prompt S] [--max-tokens N]
                                    smoke-test the dblocks-backed Model impl
                                    (feature-gated on `dblocks`; without the

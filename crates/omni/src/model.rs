@@ -1,10 +1,7 @@
 //! `omni model` — inspect the model seam.
 //!
-//! Two subcommands, and neither of them talks to a model:
-//!
-//! - `omni model peregrine [--url U] [--key K]` builds a client and prints what
-//!   it would send, then tries `/health`. It is a **smoke test**, and it reports
-//!   a server that is down as down rather than as an empty reply.
+//! - `omni model peregrine [--prompt S]` prints the request and probes `/health`.
+//!   Only `--complete` and `--stream` send the prompt to the model.
 //! - `omni model dialects` prints the peregrine dialect differences this build
 //!   is built against.
 //!
@@ -204,7 +201,10 @@ fn parse_unifur_flags(args: &[String]) -> Result<UnifurFlags, Usage> {
 }
 
 fn parse_flags(args: &[String]) -> Result<Flags, Usage> {
-    let mut f = Flags::default();
+    let mut f = Flags {
+        prompt: "Reply with exactly: ok".into(),
+        ..Flags::default()
+    };
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -224,6 +224,13 @@ fn parse_flags(args: &[String]) -> Result<Flags, Usage> {
                 f.model = Some(
                     args.get(i + 1).ok_or_else(|| Usage::new("--model needs a value"))?.clone(),
                 );
+                i += 2;
+            }
+            "--prompt" => {
+                f.prompt = args
+                    .get(i + 1)
+                    .ok_or_else(|| Usage::new("--prompt needs a value"))?
+                    .clone();
                 i += 2;
             }
             "--max-tokens" => {
@@ -259,6 +266,7 @@ struct Flags {
     url: Option<String>,
     key: Option<String>,
     model: Option<String>,
+    prompt: String,
     complete: bool,
     stream: bool,
     max_tokens: Option<usize>,
@@ -272,7 +280,7 @@ fn peregrine(args: &[String]) -> Result<ExitCode, Usage> {
         ..Config::default()
     };
 
-    let history = vec![Message::user("Reply with exactly: ok")];
+    let history = vec![Message::user(flags.prompt)];
     // 16 is enough for a non-thinking model and far too few for one that emits
     // reasoning tokens first — which surfaces as `finish_reason: length` with an
     // empty body. That is a useful thing for a smoke test to show, so the flag
@@ -515,5 +523,38 @@ fn dialects() -> Result<ExitCode, Usage> {
     println!("Verified by the `peregrine` certificate group:");
     println!("  scripts/verify-certificates.sh --group peregrine");
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Usage, parse_flags};
+
+    #[test]
+    fn peregrine_defaults_to_a_dry_run_with_the_smoke_prompt() -> Result<(), Usage> {
+        let flags = parse_flags(&[])?;
+        assert_eq!(flags.prompt, "Reply with exactly: ok");
+        assert!(flags.model.is_none());
+        assert!(!flags.complete);
+        Ok(())
+    }
+
+    #[test]
+    fn peregrine_preserves_the_prompt_and_explicit_model() -> Result<(), Usage> {
+        let text = "  Write a function.\nReturn \"✓\".\n";
+        let args = ["--model", "nina/auto", "--prompt", text, "--stream"].map(String::from);
+        let flags = parse_flags(&args)?;
+        assert_eq!(flags.prompt, text);
+        assert_eq!(flags.model.as_deref(), Some("nina/auto"));
+        assert!(flags.complete && flags.stream);
+        Ok(())
+    }
+
+    #[test]
+    fn peregrine_requires_a_prompt_value() {
+        assert!(matches!(
+            parse_flags(&["--prompt".into()]),
+            Err(Usage(message)) if message == "--prompt needs a value"
+        ));
+    }
 }
 

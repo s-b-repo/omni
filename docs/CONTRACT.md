@@ -148,7 +148,8 @@ comments:
 | `temperature` | defaults to **0.0**, not OpenAI's 1.0 | send 0.0 explicitly |
 | `top_k` | applied **before** `top_p` | match the precedence |
 | `tool_choice` | only the exact string `"none"` disables | `"required"` is accepted and ignored |
-| `model`, `n`, `stop`, `seed`, `logprobs`, penalties, `response_format`, `stream_options` | ignored | omni must not depend on them |
+| `model` | selects a route on `--nina-modules` | pass `--model nina/field/general` to pin the general expert or `--model nina/auto` to route by prompt |
+| `n`, `stop`, `seed`, `logprobs`, penalties, `response_format`, `stream_options` | ignored | omni must not depend on them |
 | `X-Peregrine-Priority` | `high` \| `normal`, two-tier queue | a real knob |
 | 503 `overloaded_error` | the peer's own load signal | retryable, with backoff |
 | 413 | prompt over `--max-prompt-tokens` | a hard budget error, never retried |
@@ -377,17 +378,15 @@ their absence named and the absence removed; they stay listed with what is
 true now, because moving them silently out of the list would make a reader
 of a cached copy think they were never claimed.
 
-- **No peregrine server has been exercised.** Still true for
-  `peregrine-serve`; the twenty-seven `peregrine` certificates and the
-  client tests prove the dialect and the transport, not peregrine's
-  behaviour. ~~The transport was proven end to end against ollama on
-  :11434~~ — it has now **also** been proven against the sibling
-  `mesh-shim` (Python stdlib, shells out to `dblocks`): see
-  `scripts/verify-live-mesh.sh`, which boots the shim, drives
-  `omni model peregrine --complete` at it, and asserts four markers the
-  live run must produce. "It works against a compatible server" is still
-  the weaker claim; the stronger "it works against peregrine" waits on
-  peregrine-serve actually running on this machine.
+- ~~**No Peregrine server has been exercised.**~~ On 2026-12-19 the
+  blocking client completed requests against a local
+  `peregrine-serve --nina-modules` server using the Unifur decoder. The
+  updated server accepts the default smoke request without a model.
+  Older Nina servers may return HTTP 422 unless the caller specifies
+  `--model nina/auto`. Use `--prompt` to send a custom message with
+  `--complete`. A successful call establishes transport compatibility.
+  Score the reply separately and record the token limit and finish reason.
+  The independent shim check remains in `scripts/verify-live-mesh.sh`.
 - ~~**The event stream is read, not consumed.**~~ **Closed.**
   `omni model peregrine --stream` wires `Peregrine::stream` end-to-end:
   manual iteration, delta-at-a-time stdout, server-error and

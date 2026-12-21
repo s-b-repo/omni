@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # audit-bad-patterns.sh — omni's other gate, next to `omni verify`.
 #
+# The optional broad regex report is available as scripts/audit-matrix.sh.
 # Two properties this gate has that a linter does not:
 #
 #   1. **It ratchets.** `--strict` fails when a section's count *exceeds* its
@@ -98,10 +99,22 @@ mapfile -t FILES < <(
     if [ -n "$FILE_LIST" ]; then
         IFS=',' read -r -a explicit <<< "$FILE_LIST"; printf '%s\n' "${explicit[@]}"
     else
-        find "$ROOT/crates" -name '*.rs' -type f 2>/dev/null | sort
+        find "$ROOT/crates" -type f \( -name '*.rs' -o -name Cargo.toml \) | sort
         printf '%s\n' "$ROOT/Cargo.toml"
     fi
 )
+
+if [ -z "$FILE_LIST" ] && ! printf '%s\n' "${FILES[@]}" | grep -E '\.rs$' >/dev/null; then
+    echo "audit: no Rust sources found under $ROOT/crates" >&2
+    exit 2
+fi
+for file in "${FILES[@]}"; do
+    if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+        echo "audit: unreadable input: $file" >&2
+        exit 2
+    fi
+done
+echo "Auditing ${#FILES[@]} file(s)"
 
 scan() {
     # scan <section-letter> <match-regex> [exclude-regex]
