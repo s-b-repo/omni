@@ -119,7 +119,8 @@ SUBCOMMANDS
     rollout --out PATH [--tasks-file PATH] [--patch-file PATH | --patch-stdin]
                        [--packet-out PATH] [--graph-out PATH]
                                    compare a scripted baseline and a patch;
-                                   see 'omni rollout --help' for details
+                                   or --live --url URL [--model NAME] for
+                                   live AdaptiveHarness tool-call rollouts
     help                           this text
 
 GATES
