@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 pub mod record;
 pub mod adaptive;
 pub mod lifecycle;
+pub mod live_rollout;
 pub mod session;
 pub mod quality;
 pub mod rollout;

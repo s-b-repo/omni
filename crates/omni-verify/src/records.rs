@@ -25,10 +25,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use omni_core::{HookEpisode, write_atomic};
+use omni_eval::route::RouteRegistry;
+use omni_eval::scorecard::{SCORECARD_VERSION, Scorecard};
 use omni_eval::{Batch, Reward, RunOutcome};
 use omni_graph::{Action, ActionNode, EdgeKind, Graph, GraphSnapshot, GraphUpdate, Node};
-use omni_loop::RolloutRecord;
+use omni_loop::lifecycle::{RUN_LIFECYCLE_VERSION, RunLifecycle, RunState};
 use omni_loop::rollout::PatchVerdict;
+use omni_loop::RolloutRecord;
 
 use crate::{Certificate, cert, exact, failed};
 
@@ -42,6 +45,12 @@ pub fn run() -> Vec<Certificate> {
         graph_snapshot_round_trips(),
         graph_snapshot_missing_version_is_refused(),
         graph_snapshot_tampered_mirror_is_refused(),
+        route_registry_round_trips(),
+        route_registry_missing_version_is_refused(),
+        scorecard_round_trips(),
+        scorecard_tampered_summary_is_refused(),
+        run_lifecycle_round_trips(),
+        run_lifecycle_wrong_version_is_refused(),
     ]
 }
 
@@ -405,4 +414,198 @@ fn graph_snapshot_tampered_mirror_is_refused() -> Certificate {
         residual,
         0.0,
     )
+}
+
+// ---- RouteRegistry, Scorecard, RunLifecycle -----------------------------
+
+fn sample_digest(ch: char) -> String {
+    format!("sha256:{}", std::iter::repeat_n(ch, 64).collect::<String>())
+}
+
+fn route_registry_sample_json() -> serde_json::Value {
+    serde_json::json!({
+        "version": 1,
+        "routes": [{
+            "name": "nina",
+            "provider": "raw_model",
+            "designation": "research-demo",
+            "pin": {
+                "model_digest": sample_digest('a'),
+                "context_len": 1024,
+                "profile": {"decode": "greedy-t0"}
+            },
+            "floor": {
+                "metric": "exact-through-eos",
+                "min_accuracy": 0.5,
+                "min_cases": 100
+            }
+        }]
+    })
+}
+
+fn route_registry_round_trips() -> Certificate {
+    let theorem = "a valid RouteRegistry round-trips through JSON and preserves its route count and version";
+    let text = match serde_json::to_string(&route_registry_sample_json()) {
+        Ok(s) => s,
+        Err(e) => return cert("records", "route_registry_round_trips", theorem, failed("serialize", &e.to_string()), 0.0),
+    };
+    let residual = match RouteRegistry::from_json(&text) {
+        Ok(reg) => match serde_json::to_string(&reg) {
+            Ok(again) => match RouteRegistry::from_json(&again) {
+                Ok(back) => exact(reg == back && back.version == 1 && back.routes.len() == 1),
+                Err(e) => failed("re-parse", &e.to_string()),
+            },
+            Err(e) => failed("re-serialize", &e.to_string()),
+        },
+        Err(e) => failed("parse", &e.to_string()),
+    };
+    cert("records", "route_registry_round_trips", theorem, residual, 0.0)
+}
+
+fn route_registry_missing_version_is_refused() -> Certificate {
+    let theorem = "a RouteRegistry without `version` is refused identically to an unknown version";
+    let bad = serde_json::json!({ "routes": [] });
+    let text = match serde_json::to_string(&bad) {
+        Ok(s) => s,
+        Err(e) => return cert("records", "route_registry_missing_version_is_refused", theorem, failed("serialize", &e.to_string()), 0.0),
+    };
+    let residual = match RouteRegistry::from_json(&text) {
+        Err(omni_core::Error::ContractVersion { .. }) | Err(omni_core::Error::Format(_)) => exact(true),
+        Err(other) => failed("unexpected error kind", &other.to_string()),
+        Ok(_) => exact(false),
+    };
+    cert("records", "route_registry_missing_version_is_refused", theorem, residual, 0.0)
+}
+
+fn sample_scorecard() -> Result<Scorecard, omni_core::Error> {
+    use omni_eval::route::AnswerProvider;
+    use omni_eval::scorecard::{CaseOutcome, CaseRecord, RunHeader, Split};
+    Scorecard::new(
+        RunHeader {
+            route: "nina".into(),
+            split: Split::Heldout,
+            metric: "exact-through-eos".into(),
+            dataset_digest: sample_digest('b'),
+            model_digest: sample_digest('a'),
+            inference_profile: std::collections::BTreeMap::new(),
+            abstain: None,
+        },
+        vec!["c1".into(), "c2".into()],
+        vec![
+            CaseRecord {
+                id: "c1".into(),
+                domain: "coding/rust".into(),
+                outcome: CaseOutcome::Correct,
+                provider: AnswerProvider::RawModel,
+                confidence: Some(0.9),
+                fallback: None,
+                detail: None,
+            },
+            CaseRecord {
+                id: "c2".into(),
+                domain: "coding/rust".into(),
+                outcome: CaseOutcome::Wrong,
+                provider: AnswerProvider::RawModel,
+                confidence: Some(0.4),
+                fallback: None,
+                detail: None,
+            },
+        ],
+    )
+}
+
+fn scorecard_round_trips() -> Certificate {
+    let theorem = "a reconciled Scorecard round-trips through JSON unchanged and keeps its version";
+    let residual = match sample_scorecard() {
+        Ok(card) => match serde_json::to_string(&card) {
+            Ok(text) => match Scorecard::from_json(&text) {
+                Ok(back) => exact(back == card && back.version == SCORECARD_VERSION),
+                Err(e) => failed("parse", &e.to_string()),
+            },
+            Err(e) => failed("serialize", &e.to_string()),
+        },
+        Err(e) => failed("build fixture", &e.to_string()),
+    };
+    cert("records", "scorecard_round_trips", theorem, residual, 0.0)
+}
+
+fn scorecard_tampered_summary_is_refused() -> Certificate {
+    let theorem = "a Scorecard whose stored tally disagrees with its own case rows is refused";
+    let residual = match sample_scorecard().and_then(|card| serde_json::to_value(&card).map_err(omni_core::Error::from)) {
+        Ok(mut value) => {
+            let Some(correct) = value.pointer_mut("/providers/raw_model/outcomes/correct") else {
+                return cert(
+                    "records",
+                    "scorecard_tampered_summary_is_refused",
+                    theorem,
+                    failed("tamper", "pointer /providers/raw_model/outcomes/correct missing"),
+                    0.0,
+                );
+            };
+            *correct = serde_json::json!(99);
+            match serde_json::to_string(&value) {
+                Ok(text) => match Scorecard::from_json(&text) {
+                    Err(_) => exact(true),
+                    Ok(_) => exact(false),
+                },
+                Err(e) => failed("serialize", &e.to_string()),
+            }
+        }
+        Err(e) => failed("build fixture", &e.to_string()),
+    };
+    cert("records", "scorecard_tampered_summary_is_refused", theorem, residual, 0.0)
+}
+
+fn run_lifecycle_round_trips() -> Certificate {
+    let theorem = "a RunLifecycle written via write_atomic reads back equal with matching version";
+    let dir = scratch("lc-roundtrip");
+    let path = dir.join("life.json");
+    let record = RunLifecycle {
+        version: RUN_LIFECYCLE_VERSION,
+        run_id: "cert-run".into(),
+        state: RunState::Complete,
+        pid: Some(std::process::id()),
+        started_unix: 10,
+        heartbeat_unix: 20,
+        ended_unix: Some(25),
+        steps_completed: 4,
+        last_durable_step: Some("step-4".into()),
+        detail: None,
+    };
+    let residual = match record.write(&path) {
+        Ok(()) => match RunLifecycle::read(&path) {
+            Ok(back) => exact(back == record),
+            Err(e) => failed("read", &e.to_string()),
+        },
+        Err(e) => failed("write", &e.to_string()),
+    };
+    if let Err(e) = std::fs::remove_dir_all(&dir) {
+        omni_core::note_advisory(&format!("cleaning up {}", dir.display()), &omni_core::Error::from(e));
+    }
+    cert("records", "run_lifecycle_round_trips", theorem, residual, 0.0)
+}
+
+fn run_lifecycle_wrong_version_is_refused() -> Certificate {
+    let theorem = "a RunLifecycle with an unknown version is refused by RunLifecycle::read";
+    let dir = scratch("lc-v77");
+    let path = dir.join("v77.json");
+    let bad = serde_json::json!({
+        "version": 77,
+        "run_id": "bad",
+        "state": "complete",
+        "started_unix": 1,
+        "heartbeat_unix": 1,
+        "steps_completed": 0
+    });
+    let residual = match serde_json::to_string(&bad).map_err(omni_core::Error::from).and_then(|s| write_atomic(&path, &s)) {
+        Ok(()) => match RunLifecycle::read(&path) {
+            Err(_) => exact(true),
+            Ok(_) => exact(false),
+        },
+        Err(e) => failed("write fixture", &e.to_string()),
+    };
+    if let Err(e) = std::fs::remove_dir_all(&dir) {
+        omni_core::note_advisory(&format!("cleaning up {}", dir.display()), &omni_core::Error::from(e));
+    }
+    cert("records", "run_lifecycle_wrong_version_is_refused", theorem, residual, 0.0)
 }

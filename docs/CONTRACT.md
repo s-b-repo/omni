@@ -401,19 +401,22 @@ of a cached copy think they were never claimed.
   on failure, four grep-reducible markers, tears down its own subprocess
   and tempdir. Not yet added to AGENTS.md's standing gate list — a
   review conversation, not a bookkeeping one.
-- **Route records are not certified by `omni verify`.** `RouteRegistry`,
-  `Scorecard` and `RunLifecycle` gate their own versions and have unit tests.
-  They are not yet rows in `omni-verify`'s `records` group. Adding them would
-  change the certificate count that `omni verify` prints. Omni serves the
-  native `nina` route. The `nina-assisted`, `nina-chat` and other suite routes
-  are served elsewhere and do not yet read this registry.
-- **There is no harness engineer model.** `HookPacket` exists and is
-  tested; the thing that reads one and emits a patch does not. Every
-  current patch is hand-authored or hand-seeded.
-- **Rollout rewards come from scripted evaluations.** `omni-loop::rollout`
-  hosts the four hook positions and computes rewards from the playbooks.
-  `omni rollout` writes versioned results for those comparisons. Live model
-  evaluation remains unimplemented.
+- **Route records are now certified by `omni verify`.** `RouteRegistry`,
+  `Scorecard` and `RunLifecycle` have six exact round-trip, missing/wrong-version,
+  and tampered-summary certificates in `omni-verify`'s `records` group. Omni
+  serves the native `nina` route. The `nina-assisted`, `nina-chat` and other
+  suite routes are served elsewhere and do not yet read this registry.
+- **There is no trained harness engineer model.** `HookPacket` exists and is
+  tested; `AdaptiveHarness` produces deterministic fixed-vocabulary declarative
+  patches from typed episode statuses without copying untrusted text. A learned
+  patch generator model does not exist yet.
+- ~~**Rollout rewards only come from scripted evaluations.**~~ **Partially closed.**
+  `omni-loop::rollout` still hosts the scripted playbook demo, and
+  `omni-loop::live_rollout` now drives any `omni_model::Model` through multi-turn
+  tool-call episodes (`Gate` checks, error feedback, repetition ceilings,
+  content-derived task identities, and `AdaptiveHarness` paired rerun-delta
+  rewards). Live verification against a capable external server still requires
+  a running tool-capable model endpoint.
 - ~~**`omni-model-unifur` will not work.**~~ **Partially closed.**
   Code side: with `--features dblocks`, `Dblocks` implements
   `omni_model::Model` by shelling out to a built `dblocks lm generate`
