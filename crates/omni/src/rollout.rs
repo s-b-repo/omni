@@ -499,7 +499,7 @@ fn dispatch_live(flags: &Flags) -> Result<ExitCode, Error> {
     let config = PeregrineConfig {
         base_url: url.to_string(),
         api_key: flags.key.clone(),
-        timeout_secs: 30,
+        timeout_secs: 180,
         ..PeregrineConfig::default()
     };
     let mut client = Peregrine::new(config)?;
