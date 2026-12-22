@@ -32,7 +32,7 @@ def check_shapes(schema, local):
     for field in ("request_suffix", "response_suffix"):
         ensure(schema["channel"][field] == local[field], f"Unifur and Omni disagree on {field}")
     specs = {item["name"]: item for item in schema["messages"]}
-    # Omni's own messages (see OMNI_OWN_MESSAGES in verify-cross-repo.sh): HookPacket, and
+    # Omni's own messages (see OMNI_OWN_MESSAGES in verify-deployed-interop.sh): HookPacket, and
     # AdaptiveState, the adaptive harness's local state file; unifur never exchanges either.
     expected = {item["name"]: item for item in local["messages"] if item["name"] not in OMNI_OWN_MESSAGES}
     ensure(len(specs) == len(schema["messages"]) and specs.keys() == expected.keys(),

@@ -1,6 +1,6 @@
 [package]
 name = "omni-ctx"
-description = "The ContextPlane: a working set that outlives the attention window. Speaks the deployed unifur<->subnext file channel and hosts a local DCR."
+description = "A working set that outlives the attention window, with a local DCR and a versioned file-channel client."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,8 +10,9 @@ repository.workspace = true
 [dependencies]
 omni-core = { workspace = true }
 omni-model = { workspace = true }
-# The sibling Subnext checkout owns DCR and the stored evidence.
-# Omni hosts the file-channel responder and forwards queries to Subnext.
+# Use the Subnext checkout beside the Omni repository: it owns DCR and the
+# stored evidence. Omni hosts the file-channel responder and forwards queries
+# to Subnext.
 dcr = { path = "../../../subnext" }
 serde = { workspace = true }
 serde_json = { workspace = true }

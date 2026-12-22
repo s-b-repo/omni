@@ -36,6 +36,8 @@
 //! second, private refusal path left in this file, and
 //! `gated_rows_parse_into_the_types_they_name` is what keeps it that way.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use omni_core::Error;
 use omni_core::contract::{
     CHANNEL_ENVELOPE_VERSION, CONTEXT_HIT_VERSION, CONTEXT_PUT_VERSION, CONTEXT_QUERY_VERSION,
@@ -236,6 +238,59 @@ const GATED: &[Gated] = &[
         round_trip: round_trip::<omni_core::AdaptiveState>,
     },
 ];
+
+/// Check the manifest emitted by a file-channel peer against Omni's wire fixtures.
+pub fn check_peer_manifest(json: &str) -> Result<(), Error> {
+    use omni_core::contract::{PROTOCOL, REQUEST_SUFFIX, RESPONSE_SUFFIX};
+
+    let document: Value = serde_json::from_str(json)?;
+    if document["version"].as_u64() != Some(1) || document["protocol"].as_str() != Some(PROTOCOL) {
+        return Err(Error::Format("peer manifest protocol or document version differs".into()));
+    }
+    let channel = &document["channel"];
+    if channel["request_suffix"].as_str() != Some(REQUEST_SUFFIX)
+        || channel["response_suffix"].as_str() != Some(RESPONSE_SUFFIX)
+    {
+        return Err(Error::Format("peer file-channel suffixes differ".into()));
+    }
+    let messages = document["messages"]
+        .as_array()
+        .ok_or_else(|| Error::Format("peer manifest needs a messages array".into()))?;
+    let mut by_name = BTreeMap::new();
+    for message in messages {
+        let name = message["name"]
+            .as_str()
+            .ok_or_else(|| Error::Format("peer message has no name".into()))?;
+        if by_name.insert(name, message).is_some() {
+            return Err(Error::Format(format!("peer message {name} appears twice")));
+        }
+    }
+    // HookPacket and AdaptiveState are Omni's own messages: no peer exchanges them.
+    for row in GATED
+        .iter()
+        .filter(|row| !matches!(row.kind, "HookPacket" | "AdaptiveState"))
+    {
+        let message = by_name
+            .remove(row.kind)
+            .ok_or_else(|| Error::Format(format!("peer manifest is missing {}", row.kind)))?;
+        if message["version"].as_u64() != Some(u64::from(row.supported)) {
+            return Err(Error::Format(format!("peer message {} has a different version", row.kind)));
+        }
+        let sample: BTreeMap<String, Value> = serde_json::from_str(row.sample)?;
+        let expected: BTreeSet<&str> = sample.keys().map(String::as_str).filter(|&field| field != "version").collect();
+        let values = message["fields"]
+            .as_array()
+            .ok_or_else(|| Error::Format(format!("peer message {} needs a fields array", row.kind)))?;
+        let fields: BTreeSet<&str> = values.iter().filter_map(Value::as_str).collect();
+        if fields.len() != values.len() || fields != expected {
+            return Err(Error::Format(format!("peer message {} fields differ", row.kind)));
+        }
+    }
+    if !by_name.is_empty() {
+        return Err(Error::Format(format!("unrecognised peer messages: {:?}", by_name.keys())));
+    }
+    Ok(())
+}
 
 /// Version and JSON field names of the messages checked by the certificates.
 pub fn wire_shapes() -> Result<Vec<Value>, Error> {
@@ -736,6 +791,25 @@ mod tests {
         if names.len() != 8 {
             return Err(format!("GATED has {} rows, expected 8: {names:?}", names.len()));
         }
+        Ok(())
+    }
+
+    /// The Unifur-exported manifest checked in at `interop/contract.json`
+    /// carries the six shared messages only. Omni's own messages (HookPacket,
+    /// AdaptiveState) must not be demanded from a peer, and a missing shared
+    /// message must still be refused.
+    #[test]
+    fn a_peer_manifest_is_not_asked_for_omni_own_messages() -> Result<(), Error> {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../interop/contract.json");
+        let manifest = std::fs::read_to_string(&path)?;
+        check_peer_manifest(&manifest)?;
+        let mut document: Value = serde_json::from_str(&manifest)?;
+        let messages = document["messages"]
+            .as_array_mut()
+            .ok_or_else(|| Error::Format("the manifest has no messages array".into()))?;
+        messages.retain(|message| message["name"] != "MemoryAppend");
+        assert!(check_peer_manifest(&document.to_string()).is_err());
         Ok(())
     }
 }

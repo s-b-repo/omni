@@ -101,7 +101,7 @@ SUBCOMMANDS
                                    Mirrors the peregrine entry: show argv,
                                    probe the preconditions, only call on --complete.
     model nina --binary P --generator P --tokenizer P
-               [--backend cpu|wgpu [--device DEVICE]]
+               [--backend cpu|wgpu [--device ADAPTER]]
                [--decode-policy P | --compare-decode-policy P]
                [--dcr P --context-store P [--context-budget N]]
                                    Read a question on stdin and run native NCM.
@@ -144,7 +144,11 @@ fn cmd_context_respond(args: &[String]) -> Result<ExitCode, Error> {
                 .ok_or_else(|| Error::Format("BUDGET must be between 1 and 4096".into()))?;
             (directory, dcr, store, budget)
         }
-        _ => return Err(Error::Format("usage: context-respond CHANNEL DCR STORE [BUDGET]".into())),
+        _ => {
+            return Err(Error::Format(
+                "usage: context-respond CHANNEL DCR STORE [BUDGET]".into(),
+            ));
+        }
     };
     let channel = Channel::new(ChannelOptions {
         dir: PathBuf::from(directory),
@@ -229,18 +233,15 @@ fn cmd_contract(args: &[String]) -> Result<ExitCode, Error> {
     println!();
 
     let deployed = "deployed (unifur <-> subnext)";
-    let omni_own = "omni's own (harness-edit evidence)";
-    let rows: [(&str, u32, &str); 5] = [
-        ("ContextQuery", contract::CONTEXT_QUERY_VERSION, deployed),
-        ("ContextHit", contract::CONTEXT_HIT_VERSION, deployed),
-        ("ChannelRequest", contract::CHANNEL_ENVELOPE_VERSION, deployed),
-        ("ChannelResponse", contract::CHANNEL_ENVELOPE_VERSION, deployed),
-        ("HookPacket", contract::HOOK_PACKET_VERSION, omni_own),
-    ];
-
+    let omni_own = "omni's own (harness evidence and state)";
     let (header_name, header_status) = ("message", "status");
     println!("{:<18} {:>8}  {}", header_name, "version", header_status);
-    for (name, version, status) in rows {
+    for &(name, version) in contract::VERSIONED_MESSAGES {
+        let status = if matches!(name, "HookPacket" | "AdaptiveState") {
+            omni_own
+        } else {
+            deployed
+        };
         println!("{name:<18} {version:>8}  {status}");
     }
 

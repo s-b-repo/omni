@@ -53,7 +53,7 @@ cargo test --workspace                            # 0 failures
 cargo clippy --workspace --all-targets            # no new warnings
 scripts/audit-bad-patterns.sh --strict            # exit 0 required
 scripts/verify-certificates.sh                    # every certificate, exit 0 required
-scripts/verify-cross-repo.sh --strict             # workspace wire contract and responder
+scripts/verify-cross-repo.sh --strict             # no drift from the other repos
 ```
 
 Plus, before you trust either audit script itself:
@@ -66,11 +66,21 @@ scripts/verify-cross-repo.sh --self-test          # so does this one
 The last four have the same shape on purpose: one command each, non-zero on
 failure, reason on stderr.
 
-`verify-cross-repo.sh` checks the sibling Subnext dependency, compares the
-Unifur-generated contract with Omni's certified message shapes, and runs a
-file-channel round trip against a real Subnext store. `--deployed` runs the
-historical deployment audit, which also checks the vendored Peregrine port
-and the citations tied to those checkouts.
+`verify-cross-repo.sh` uses the sibling Subnext, Unifur and Peregrine
+checkouts. It resolves the revision-pinned experiment citations, checks
+Unifur's emitted file-channel manifest against Omni's wire types, and
+trains a small CPU fixture to exercise the actual Subnext and Nina CLI route.
+It validates the bounded evidence, counts latent updates, and compares the
+Subnext store hashes after inference. Use `--deployed-contract PATH` to
+validate a deployment's manifest in the same run. `HookPacket` and
+`AdaptiveState` are Omni's own messages and are never asked of a peer.
+
+`verify-cross-repo.sh --workspace` compares the Unifur-generated contract
+checked in at `interop/contract.json` with Omni's certified message shapes and
+runs a file-channel round trip, including rejection and replay, against a real
+Subnext store. `--deployed` (or `--legacy-interop`) runs the historical
+deployment audit, which also checks the vendored Peregrine port and the
+citations tied to those checkouts.
 
 `--all-targets` on clippy is not optional. Without it `cargo check` skips test
 targets, so a signature change can leave a `#[cfg(test)]` module uncompilable
@@ -147,8 +157,9 @@ what it gates: the `GATED` table in `omni-verify`'s contract group. If you add a
 message and do not add it to that table, the certificate is no longer describing
 the workspace.
 
-The context message shapes are already deployed at version 1 on both sides of
-`/srv/m-sda/unifur/interop/`. **Implement them; do not redefine them.**
+The file-channel message shapes are version 1. Compare a peer's emitted
+manifest with `omni-verify peer-contract PATH`. The Subnext
+`context-read` interface uses the same versioned `ContextHit`.
 
 ### 6. A claim that cannot be reduced to a residual is not a certificate.
 
